@@ -101,6 +101,46 @@ globalThis.fetch = async (url, init) => {
   lastUpstream = { url: String(url), init, body: JSON.parse(init.body) };
   const mode = globalThis.__MODE__ || 'normal';
 
+  // 兼容端点 4xx、原生端点可用 —— 这是 Llama 3.2 1B / Gemma / Mistral 的真实故障形态
+  if (mode === 'compat-fail-native-ok') {
+    if (u.includes('/ai/run/')) {
+      return sseResponse(['data: {"response":"原生兜底成功"}\n\n', 'data: [DONE]\n\n']);
+    }
+    return new Response(JSON.stringify({ errors: [{ message: 'Bad request: invalid input' }] }), {
+      status: 400,
+      headers: { 'Content-Type': 'application/json' },
+    });
+  }
+  if (mode === 'compat-fail-native-fail') {
+    return new Response(JSON.stringify({ errors: [{ message: 'Model is not available for this account' }] }), {
+      status: 400,
+      headers: { 'Content-Type': 'application/json' },
+    });
+  }
+  if (mode === 'bad-input') {
+    return new Response(
+      JSON.stringify({
+        errors: [
+          {
+            message:
+              "AiError: Bad input: Error: oneOf at '/' not met, 0 matches: required properties at '/' are 'prompt', Type mismatch of '/messages/0/content', 'array' not in 'string'",
+          },
+        ],
+      }),
+      { status: 400, headers: { 'Content-Type': 'application/json' } },
+    );
+  }
+  if (mode === 'health') {
+    if (u.includes('/ai/run/')) return sseResponse(['data: {"response":"ok"}\n\n', 'data: [DONE]\n\n']);
+    if (/llama-3\.2-1b/.test(String(init?.body || ''))) {
+      return new Response(JSON.stringify({ errors: [{ message: 'Bad request: model not supported on this endpoint' }] }), {
+        status: 400,
+        headers: { 'Content-Type': 'application/json' },
+      });
+    }
+    return sseResponse(['data: {"choices":[{"delta":{"content":"ok"}}]}\n\n', 'data: [DONE]\n\n']);
+  }
+
   if (mode === 'openai-stream') {
     return sseResponse([
       'data: {"choices":[{"delta":{"role":"assistant"}}]}\n\n',
@@ -626,6 +666,75 @@ console.log('\n[12] 剩余额度：GraphQL 用量换算百分比');
   const r = await usage({ ...env, DB: makeDB() });
   const j2 = await r.json();
   check('未配置 → 412 NOT_CONFIGURED', r.status === 412 && j2.error.code === 'NOT_CONFIGURED');
+}
+
+console.log('\n[9] 兼容端点 4xx → 原生 /ai/run 自动兜底');
+{
+  globalThis.__MODE__ = 'compat-fail-native-ok';
+  const r = await call('/api/chat', {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ message: '你好', model: '@cf/meta/llama-3.2-1b-instruct', context_rounds: 0 }),
+  });
+  const frames = await readFrames(r);
+  const text = frames.filter((f) => f.delta).map((f) => f.delta).join('');
+  check('兼容端点失败后回退原生，仍能出字', text === '原生兜底成功', text);
+  check('首帧标记 via=native（便于排查）', frames.some((f) => f.via === 'native'));
+  check(
+    '回退到 /ai/run/<model> 端点',
+    lastUpstream.url.includes('/ai/run/@cf/meta/llama-3.2-1b-instruct'),
+    lastUpstream.url,
+  );
+  check('原生请求体不带 model 字段（走路径）', !('model' in lastUpstream.body));
+  check('原生请求仍带 messages + max_tokens', Array.isArray(lastUpstream.body.messages) && lastUpstream.body.max_tokens > 0);
+}
+
+console.log('\n[10] 两个端点都失败 → 报错里保留两边原因');
+{
+  globalThis.__MODE__ = 'compat-fail-native-fail';
+  const r = await call('/api/chat', {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ message: '你好', model: '@cf/meta/llama-3.2-1b-instruct', context_rounds: 0 }),
+  });
+  const j = await r.json();
+  check('返回错误信封', j.ok === false && Boolean(j.error?.code));
+  check('错误里带上兼容端点的原因', /兼容端点/.test(String(j.error?.detail || '')), j.error?.detail);
+}
+
+console.log('\n[11] 模型 schema 不匹配 → 报 MODEL_INPUT_UNSUPPORTED');
+{
+  globalThis.__MODE__ = 'bad-input';
+  const r = await call('/api/chat', {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ message: '你好', model: '@cf/meta/llama-3.2-1b-instruct', context_rounds: 0 }),
+  });
+  const j = await r.json();
+  check(
+    'AiError: Bad input → MODEL_INPUT_UNSUPPORTED',
+    j.ok === false && j.error?.code === 'MODEL_INPUT_UNSUPPORTED',
+    JSON.stringify(j.error),
+  );
+  check('提示里让用户换模型 / 测试可用性', /换一个模型|测试可用性/.test(String(j.error?.message || '')));
+}
+
+console.log('\n[12] 模型可用性探测 /api/models/health');
+{
+  globalThis.__MODE__ = 'health';
+  const r = await call('/api/models/health', {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: '{}',
+  });
+  const j = await r.json();
+  check('探测接口返回 ok', r.status === 200 && j.ok === true && Array.isArray(j.results));
+  const oneB = j.results.find((x) => x.id === '@cf/meta/llama-3.2-1b-instruct');
+  check('1B：兼容端点 400 但原生可用 → ok + via native', oneB?.ok === true && oneB?.via === 'native', JSON.stringify(oneB));
+  check('1B：记录了兼容端点失败原因', String(oneB?.compat_error || '').length > 0);
+  const eightB = j.results.find((x) => x.id === '@cf/meta/llama-3.1-8b-instruct');
+  check('8B：走兼容端点即可', eightB?.ok === true && eightB?.via === 'compat');
+  check('汇总可用数量正确', j.available === j.results.filter((x) => x.ok).length && j.available >= 2);
 }
 
 console.log(`\n结果：${pass} 通过，${fail} 失败\n`);

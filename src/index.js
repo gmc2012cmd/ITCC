@@ -206,6 +206,9 @@ export default {
       if (url.pathname === '/api/models' && request.method === 'GET') {
         return getModels(request, env);
       }
+      if (url.pathname === '/api/models/health' && request.method === 'POST') {
+        return modelHealth(request, env);
+      }
       if (url.pathname === '/api/models/sync' && request.method === 'POST') {
         return syncModels(request, env);
       }
@@ -329,12 +332,16 @@ async function getModels(request, env) {
     }
   }
 
+  // 上次探测结果：前端用来把「确定调不通」的模型标灰，避免再踩同一个坑
+  const health = await readModelHealth(env);
+
   return json(request, {
     ok: true,
     default: DEFAULT_MODEL,
     models: merged,
     neuron_daily_limit: limit,
     synced: cache ? { count: cache.count, at: cache.synced_at } : null,
+    health: health ? { map: health.map, checked_at: health.checked_at } : null,
     total: merged.length,
   });
 }
@@ -477,6 +484,236 @@ function prettyModelLabel(id) {
   // 首字母大写，保留 3.1 / 120B 这类片段
   name = name.replace(/^[a-z]/g, (c) => c.toUpperCase());
   return name || bare;
+}
+
+/* --------------------- 模型可用性探测（选型用） --------------------- */
+
+const HEALTH_DDL = `CREATE TABLE IF NOT EXISTS model_health (
+  id         INTEGER PRIMARY KEY CHECK (id = 1),
+  payload    TEXT NOT NULL,
+  checked_at TEXT NOT NULL DEFAULT (datetime('now'))
+)`;
+
+async function readModelHealth(env) {
+  try {
+    const row = await env.DB.prepare('SELECT payload, checked_at FROM model_health WHERE id = 1').first();
+    if (!row?.payload) return null;
+    const map = JSON.parse(row.payload);
+    if (!map || typeof map !== 'object' || Array.isArray(map)) return null;
+    return { map, checked_at: row.checked_at };
+  } catch {
+    return null;
+  }
+}
+
+async function writeModelHealth(env, map) {
+  try {
+    await env.DB.prepare(HEALTH_DDL).run();
+    await env.DB.prepare(
+      `INSERT INTO model_health (id, payload, checked_at)
+       VALUES (1, ?1, datetime('now'))
+       ON CONFLICT(id) DO UPDATE SET payload = excluded.payload, checked_at = excluded.checked_at`,
+    )
+      .bind(JSON.stringify(map))
+      .run();
+  } catch {}
+}
+
+/** 从任意形态的上游错误体里抠出一句人话 */
+function upstreamErrorText(raw) {
+  let msg = '';
+  try {
+    const p = JSON.parse(raw);
+    msg =
+      p?.errors?.[0]?.message ||
+      p?.error?.message ||
+      p?.error?.detail ||
+      p?.message ||
+      (typeof p?.error === 'string' ? p.error : '') ||
+      '';
+  } catch {
+    msg = raw || '';
+  }
+  return String(msg || raw || '')
+    .replace(/\s+/g, ' ')
+    .slice(0, 220);
+}
+
+/** 只读一小段流就掐断：能确认「上游真的在吐字」，又几乎不花额度 */
+async function readSnippet(res, ms = 2500) {
+  const reader = res?.body?.getReader();
+  if (!reader) return '';
+  const dec = new TextDecoder();
+  let buf = '';
+  const timer = setTimeout(() => {
+    try {
+      reader.cancel();
+    } catch {}
+  }, ms);
+  try {
+    while (buf.length < 400) {
+      const { done, value } = await reader.read();
+      if (done) break;
+      buf += dec.decode(value, { stream: true });
+      if (/\{/.test(buf)) break;
+    }
+  } catch {}
+  clearTimeout(timer);
+  try {
+    reader.cancel();
+  } catch {}
+  return buf;
+}
+
+/**
+ * 探测单个模型：先走兼容端点（对话的默认路径），失败再试原生端点。
+ * 只要求「有响应」而不要求回答完整，所以成本极低（max_tokens 8 + 提前掐断）。
+ */
+async function probeModel(cfg, m) {
+  const id = typeof m === 'string' ? m : m.id;
+  const label = typeof m === 'string' ? prettyModelLabel(m) : m.label || prettyModelLabel(id);
+  const t0 = Date.now();
+  const payload = {
+    model: id,
+    messages: [{ role: 'user', content: 'hi' }],
+    max_tokens: 8,
+    stream: true,
+  };
+
+  let compatStatus = 0;
+  let compatErr = '';
+  try {
+    const res = await callUpstream(cfg, payload);
+    compatStatus = res.status;
+    if (res.ok) {
+      const sniff = await readSnippet(res);
+      if (/\{/.test(sniff)) return { id, label, ok: true, via: 'compat', ms: Date.now() - t0 };
+      // 200 却没吐任何分片（可能是超时/空流），继续往下用原生端点确认一次
+      compatErr = '端点返回 200 但没有任何有效分片';
+    } else {
+      const raw = await res.text().catch(() => '');
+      compatErr = upstreamErrorText(raw);
+      // 鉴权 / 额度问题换端点也没用，直接收工
+      if ([401, 402, 403].includes(res.status)) {
+        return {
+          id,
+          label,
+          ok: false,
+          via: null,
+          status: res.status,
+          error: compatErr || `HTTP ${res.status}`,
+          ms: Date.now() - t0,
+        };
+      }
+    }
+  } catch (e) {
+    compatErr = String(e?.message || e).slice(0, 160);
+  }
+
+  // 兼容端点不行 → 试原生端点
+  try {
+    const res = await callUpstreamNative(cfg, {
+      model: id,
+      messages: [{ role: 'user', content: 'hi' }],
+      max_tokens: 8,
+    });
+    if (res.ok) {
+      const sniff = await readSnippet(res);
+      if (/\{/.test(sniff)) {
+        return {
+          id,
+          label,
+          ok: true,
+          via: 'native',
+          compat_status: compatStatus,
+          compat_error: compatErr,
+          note: '兼容端点不支持，已自动走原生端点',
+          ms: Date.now() - t0,
+        };
+      }
+    }
+    const raw = await res.text().catch(() => '');
+    const natErr = upstreamErrorText(raw);
+    return {
+      id,
+      label,
+      ok: false,
+      via: null,
+      status: res.status,
+      error: natErr || compatErr || `HTTP ${res.status}`,
+      compat_status: compatStatus,
+      compat_error: compatErr,
+      ms: Date.now() - t0,
+    };
+  } catch (e) {
+    return {
+      id,
+      label,
+      ok: false,
+      via: null,
+      status: 0,
+      error: String(e?.message || e).slice(0, 160),
+      compat_status: compatStatus,
+      compat_error: compatErr,
+      ms: Date.now() - t0,
+    };
+  }
+}
+
+/** 有限并发地跑一批探测（Workers 子请求上限 50，这里最多 2×N） */
+async function probeModelList(cfg, models, concurrency = 6) {
+  const out = new Array(models.length);
+  let cursor = 0;
+  const workers = Array.from({ length: Math.min(concurrency, models.length) }, async () => {
+    while (cursor < models.length) {
+      const i = cursor++;
+      out[i] = await probeModel(cfg, models[i]);
+    }
+  });
+  await Promise.all(workers);
+  return out;
+}
+
+/**
+ * POST /api/models/health —— 逐个探测模型是否真能出字，结果存 D1 供下次复用。
+ * 用于「到底哪些模型能用」这个反复踩坑的问题，比猜 ID 快得多。
+ */
+async function modelHealth(request, env) {
+  const cfg = await readConfig(env);
+  if (!cfg?.api_token || !cfg?.account_id) {
+    return fail(request, 'NOT_CONFIGURED', '尚未完成配置，无法探测模型。', 412);
+  }
+
+  let body = null;
+  try {
+    body = await request.json();
+  } catch {}
+
+  const cache = await readModelCache(env);
+  const builtin = new Map(MODELS.map((m) => [m.id, m]));
+  const all = [...MODELS];
+  if (cache) for (const m of cache.list) if (m?.id && !builtin.has(m.id)) all.push(m);
+
+  const only = Array.isArray(body?.ids) && body.ids.length ? new Set(body.ids.map(String)) : null;
+  // 每个模型最多 2 次子请求，Workers 免费版上限 50 次/请求 → 这里封顶 20 个
+  const targets = (only ? all.filter((m) => only.has(m.id)) : all).slice(0, 20);
+
+  const results = await probeModelList(cfg, targets);
+
+  const prev = (await readModelHealth(env))?.map || {};
+  const map = { ...prev };
+  for (const r of results) map[r.id] = { ok: r.ok, via: r.via, status: r.status || 0, error: r.error || '' };
+  await writeModelHealth(env, map);
+
+  const available = results.filter((r) => r.ok).length;
+  return json(request, {
+    ok: true,
+    checked: results.length,
+    available,
+    unavailable: results.length - available,
+    results,
+    checked_at: new Date().toISOString(),
+  });
 }
 
 async function getConfig(request, env) {
@@ -856,6 +1093,32 @@ function aiEndpoint(accountId) {
   return `https://api.cloudflare.com/client/v4/accounts/${accountId}/ai/v1/chat/completions`;
 }
 
+/**
+ * Workers AI 原生端点。
+ * OpenAI 兼容端点只覆盖「部分」模型：Llama 3.2 1B/3B、Gemma、Mistral 等
+ * 在新版上常常直接 400（这就是「换模型就报 UPSTREAM_ERROR」的根源）。
+ * 原生 /ai/run 对这些模型必定可用，所以兼容端点失败时统一回退到它。
+ */
+function nativeEndpoint(accountId, model) {
+  return `https://api.cloudflare.com/client/v4/accounts/${accountId}/ai/run/${model}`;
+}
+
+/** 按原生端点发一次请求（stream 默认开，SSE 走 {response:"..."} 格式） */
+function callUpstreamNative(cfg, payload) {
+  const body = { messages: payload.messages, stream: true };
+  if (payload.max_tokens) body.max_tokens = payload.max_tokens;
+  if (typeof payload.temperature === 'number') body.temperature = payload.temperature;
+  return fetch(nativeEndpoint(cfg.account_id, payload.model), {
+    method: 'POST',
+    headers: {
+      Authorization: `Bearer ${cfg.api_token}`,
+      'Content-Type': 'application/json',
+      Accept: 'text/event-stream',
+    },
+    body: JSON.stringify(body),
+  });
+}
+
 function toInt(value, fallback, min, max) {
   const n = Number(value);
   if (!Number.isFinite(n)) return fallback;
@@ -1037,11 +1300,62 @@ async function chat(request, env) {
     if (retry) upstream = await callUpstream(cfg, payload);
   }
 
-  /* 4. 上游报错 → 翻译成中文 */
+  /**
+   * 兼容端点对部分模型（Llama 3.2 1B/3B、Gemma、Mistral、SQLCoder…）并不开放，
+   * 会直接返回 4xx —— 但同一模型走原生 /ai/run 就一定通。
+   * 所以「不是鉴权/额度/长度问题」的 4xx 一律回退原生端点重试一次。
+   */
+  let compatError = '';
+  let nativeFail = ''; // 原生端点也失败时的「状态 + 原因」
+  let triedNative = false;
   if (!upstream.ok) {
-    const raw = await upstream.text();
+    compatError = await upstream.clone().text().catch(() => '');
+    const hardStop = [401, 402, 403, 413, 429].includes(upstream.status);
+    const softFail =
+      !hardStop &&
+      (upstream.status >= 400 ||
+        /model|invalid|unsupported|not found|bad request|schema|input/i.test(compatError));
+    if (softFail) {
+      triedNative = true;
+      try {
+        const alt = await callUpstreamNative(cfg, payload);
+        if (alt.ok) {
+          upstream = alt;
+          meta.via = 'native';
+        } else {
+          const altText = await alt.text().catch(() => '');
+          // 小模型（1B/3B）原生端点的输出上限更小：max_tokens 被拒时降到 1024 再试一次
+          if (/max_tokens|max_output_tokens/i.test(altText) && payload.max_tokens > 1024) {
+            const smaller = { ...payload, max_tokens: 1024 };
+            const alt2 = await callUpstreamNative(cfg, smaller);
+            if (alt2.ok) {
+              upstream = alt2;
+              meta.via = 'native';
+              meta.limits = { ...meta.limits, max_output: 1024 };
+            } else {
+              nativeFail = `${alt2.status} ${upstreamErrorText(await alt2.text().catch(() => ''))}`.trim();
+            }
+          } else {
+            nativeFail = `${alt.status} ${upstreamErrorText(altText)}`.trim();
+          }
+        }
+      } catch (e) {
+        nativeFail = `异常 ${String(e?.message || e).slice(0, 120)}`;
+      }
+    }
+  }
+
+  /* 4. 上游报错 → 翻译成中文（把两边的原因都留在 detail 里，方便一眼定位） */
+  if (!upstream.ok) {
+    const raw = (await upstream.text().catch(() => '')) || compatError;
     const info = translateUpstreamError(upstream.status, raw);
-    console.error('[chat] upstream error', upstream.status, raw.slice(0, 400));
+    const parts = [String(info.detail || '')];
+    if (compatError && (triedNative || compatError !== raw)) {
+      parts.push(`兼容端点：${upstreamErrorText(compatError)}`);
+    }
+    if (nativeFail) parts.push(`原生端点：${nativeFail}`);
+    info.detail = parts.filter(Boolean).join('｜');
+    console.error('[chat] upstream error', upstream.status, String(raw).slice(0, 400));
     return json(request, { ok: false, error: info }, info.status);
   }
 
@@ -1290,6 +1604,14 @@ function translateUpstreamError(status, rawText) {
   // 模型不可用
   if (/no such model|model.*not (found|exist|available)|invalid model|unsupported model|not supported/.test(text)) {
     return wrap('MODEL_UNAVAILABLE', '该模型当前不可用或你的账户未开通，请切换到其他模型。', 400);
+  }
+  // 模型 schema 不匹配：Cloudflare 每个模型的入参结构不同，兼容端点常直接拒
+  if (/bad input|invalid input|type mismatch|oneof|schema|required properties|0 matches/.test(text)) {
+    return wrap(
+      'MODEL_INPUT_UNSUPPORTED',
+      '这个模型不接受当前请求格式（Cloudflare 各模型入参 schema 不同，兼容端点常直接拒绝）。请换一个模型，或到设置页点「测试可用性」看清哪些能用。',
+      status >= 400 ? status : 400,
+    );
   }
   // 频率限制
   if (status === 429 || /rate limit|too many requests/.test(text)) {

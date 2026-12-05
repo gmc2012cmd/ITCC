@@ -26,6 +26,16 @@ CREATE TABLE IF NOT EXISTS ai_models_cache (
 );
 
 -- ------------------------------------------------------------
+-- 模型可用性探测结果（单行 JSON）：{ "@cf/xxx": { ok, via, status, error } }
+-- 「设置 → 测试可用性」后写入；/api/models 会带出来，把调不通的模型标灰
+-- ------------------------------------------------------------
+CREATE TABLE IF NOT EXISTS model_health (
+  id         INTEGER PRIMARY KEY CHECK (id = 1),
+  payload    TEXT NOT NULL,
+  checked_at TEXT NOT NULL DEFAULT (datetime('now'))
+);
+
+-- ------------------------------------------------------------
 -- 可选：聊天落库日志（当前版本前端自行保存历史，后端不做记忆）
 -- 如果以后想做"会话统计/额度看板"，取消下面注释即可
 -- ------------------------------------------------------------

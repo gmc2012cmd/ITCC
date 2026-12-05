@@ -36,6 +36,7 @@ const state = {
   contextRounds: 4,
   usage: null, // 今日额度（Neurons）：{ ok, percent_left, used, limit, ... } 或 { ok:false, error }
   neuronLimit: 10000, // 每日免费额度，服务端 /api/models 下发
+  health: {}, // { [modelId]: { ok, via, status, error } } 上次可用性探测结果
 };
 
 const ICON_SEND = `<svg class="h-[18px] w-[18px]" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M12 19V5M5 12l7-7 7 7"/></svg>`;
@@ -417,7 +418,8 @@ function createAssistantMessage(model) {
             <div class="min-w-0 flex-1">
               <div class="text-[12.5px] font-medium leading-relaxed text-rose-900">${escapeHtml(msg)}</div>
               <div class="mt-1 text-[11px] text-rose-600/80">错误码：${escapeHtml(code)}</div>
-              ${e.detail ? `<details class="mt-1.5"><summary class="cursor-pointer select-none text-[11px] text-rose-700/90">查看上游详情</summary><div class="mt-1 break-all rounded-lg bg-white/70 p-2 font-mono text-[10.5px] leading-relaxed text-rose-900/80">${escapeHtml(String(e.detail).slice(0, 600))}</div></details>` : ''}
+              ${e.detail ? `<details open class="mt-1.5"><summary class="cursor-pointer select-none text-[11px] text-rose-700/90">上游原始返回</summary><div class="mt-1 break-all rounded-lg bg-white/70 p-2 font-mono text-[10.5px] leading-relaxed text-rose-900/80">${escapeHtml(String(e.detail).slice(0, 600))}</div></details>` : ''}
+              ${code === 'UPSTREAM_ERROR' ? `<div class="mt-1.5 text-[11px] text-rose-700/80">该模型可能不支持当前端点，点顶部模型名换一个；或到设置页点「测试可用性」一次看清哪些能用。</div>` : ''}
               ${needSetup ? `<button class="mt-2 rounded-lg bg-rose-600 px-2.5 py-1 text-[11.5px] font-medium text-white transition hover:bg-rose-700" data-open-settings>去设置</button>` : ''}
             </div>
           </div>
@@ -1331,10 +1333,11 @@ function renderModelSelect() {
     .map((k) => {
       const opts = groups
         .get(k)
-        .map(
-          (m) =>
-            `<option value="${escapeHtml(m.id)}">${escapeHtml(m.label)}${m.badge ? ` · ${escapeHtml(m.badge)}` : ''}</option>`,
-        )
+        .map((m) => {
+          const bad = state.health[m.id]?.ok === false;
+          const tail = `${m.badge ? ` · ${escapeHtml(m.badge)}` : ''}${bad ? ' · 不可用' : ''}`;
+          return `<option value="${escapeHtml(m.id)}"${bad ? ' disabled' : ''}>${escapeHtml(m.label)}${tail}</option>`;
+        })
         .join('');
       return `<optgroup label="${escapeHtml(k)}">${opts}</optgroup>`;
     })
@@ -1356,11 +1359,17 @@ async function loadModels() {
   const data = await res.json();
   state.models = Array.isArray(data?.models) ? data.models : [];
   state.neuronLimit = Number(data?.neuron_daily_limit) || 10000;
+  state.health = data?.health?.map && typeof data.health.map === 'object' ? data.health.map : {};
 
   const saved = localStorage.getItem(LS.model);
   const fallback = data?.default || state.models[0]?.id || '@cf/meta/llama-3.1-8b-instruct';
   const exists = (id) => id && state.models.some((m) => m.id === id);
-  state.model = exists(saved) ? saved : exists(state.model) ? state.model : fallback;
+  const usable = (id) => exists(id) && state.health[id]?.ok !== false;
+  state.model = usable(saved)
+    ? saved
+    : usable(state.model)
+      ? state.model
+      : state.models.find((m) => state.health[m.id]?.ok !== false)?.id || fallback;
 
   renderModelSelect();
   return data;
@@ -1404,6 +1413,86 @@ async function syncModelsFromCloud() {
   } finally {
     btn.disabled = false;
     btn.textContent = '同步全部';
+  }
+}
+
+/**
+ * 逐个探测模型能不能真出字。
+ * 这是「换模型就报 UPSTREAM_ERROR」的终极排查手段：
+ * 一次性把每个模型打一遍，结果写回服务端缓存，顶部下拉里调不通的会标「不可用」。
+ */
+async function runModelHealth() {
+  const btn = $('btnHealth');
+  const box = $('healthResult');
+
+  if (!state.configured) {
+    toast('请先完成配置再测试模型', 'info');
+    return;
+  }
+
+  btn.disabled = true;
+  btn.textContent = '测试中…';
+  box.classList.remove('hidden');
+  box.innerHTML = `<div class="flex items-center gap-2 text-ink-mute"><span class="h-3.5 w-3.5 animate-spin rounded-full border-2 border-line border-t-ink"></span>正在逐个探测模型（每个只发 1 个 token，很快）…</div>`;
+
+  try {
+    const res = await fetch('/api/models/health', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: '{}',
+    });
+    const data = await res.json().catch(() => null);
+
+    if (!res.ok || !data?.ok) {
+      box.innerHTML = `<div class="rounded-lg bg-rose-50 px-2.5 py-2 text-rose-800">${escapeHtml(data?.error?.message || '探测失败，请稍后重试')}${
+        data?.error?.detail ? `<div class="mt-1 break-all font-mono text-[10px] text-rose-600/80">${escapeHtml(String(data.error.detail))}</div>` : ''
+      }</div>`;
+      return;
+    }
+
+    const map = { ...state.health };
+    for (const r of data.results || []) {
+      map[r.id] = { ok: r.ok, via: r.via, status: r.status || 0, error: r.error || '' };
+    }
+    state.health = map;
+
+    // 当前选的模型挂了 → 自动切到第一个能用的，省得用户再撞一次
+    const short = (id) => String(id).replace(/^@cf\//, '');
+    if (state.health[state.model]?.ok === false) {
+      const best = state.models.find((m) => state.health[m.id]?.ok !== false);
+      if (best) {
+        state.model = best.id;
+        localStorage.setItem(LS.model, state.model);
+        toast(`当前模型不可用，已切到 ${best.label}`, 'info');
+      }
+    }
+    renderModelSelect();
+
+    const rows = (data.results || [])
+      .map((r) => {
+        const ok = r.ok;
+        const dot = `<span class="grid h-3.5 w-3.5 shrink-0 place-items-center rounded-full ${ok ? 'bg-emerald-500' : 'bg-rose-500'} text-[9px] font-bold text-white">${ok ? '✓' : '✕'}</span>`;
+        const right = ok
+          ? `<span class="shrink-0 text-[10px] text-emerald-700">${r.via === 'native' ? '原生端点' : '兼容端点'}</span>`
+          : `<span class="shrink-0 text-[10px] text-rose-600">HTTP ${r.status || '—'}</span>`;
+        const detail = !ok && r.error ? `<div class="mt-0.5 break-all pl-5 font-mono text-[10px] leading-relaxed text-rose-600/80">${escapeHtml(String(r.error).slice(0, 160))}</div>` : '';
+        return `<div class="rounded-lg bg-surface px-2 py-1.5"><div class="flex items-center gap-1.5"><span class="flex items-center gap-1.5 truncate font-medium text-ink">${dot}${escapeHtml(r.label || short(r.id))}</span><span class="flex-1"></span>${right}</div>${detail}</div>`;
+      })
+      .join('');
+
+    const good = data.available || 0;
+    const bad = data.unavailable || 0;
+    box.innerHTML =
+      `<div class="rounded-lg px-2 py-1.5 ${bad ? 'bg-amber-50 text-amber-800' : 'bg-emerald-50 text-emerald-800'}">` +
+      `可用 <span class="font-semibold">${good}</span> 个${bad ? `，调不通 <span class="font-semibold">${bad}</span> 个（已在下拉里标灰）` : '，全部正常'}。` +
+      `</div>` +
+      rows;
+    toast(bad ? `${good} 个可用，${bad} 个不可用` : `${good} 个模型全部可用`, bad ? 'info' : 'ok');
+  } catch (e) {
+    box.innerHTML = `<div class="rounded-lg bg-rose-50 px-2.5 py-2 text-rose-800">网络异常：${escapeHtml(String(e?.message || e))}</div>`;
+  } finally {
+    btn.disabled = false;
+    btn.textContent = '测试可用性';
   }
 }
 
@@ -1464,6 +1553,7 @@ async function bootstrap() {
 
   $('btnDiag').addEventListener('click', runTokenDiag);
   $('btnSyncModels').addEventListener('click', syncModelsFromCloud);
+  $('btnHealth').addEventListener('click', runModelHealth);
 
   $('btnEye').addEventListener('click', () => {
     const inp = $('apiToken');
