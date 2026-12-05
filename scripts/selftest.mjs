@@ -88,6 +88,16 @@ globalThis.fetch = async (url, init) => {
     });
   }
 
+  // 诊断接口：Token 能看到的账号列表（注意要和 AI 端点 /accounts/{id}/ai/... 区分开）
+  if (/\/client\/v4\/accounts(\?|$)/.test(u)) {
+    return new Response(
+      JSON.stringify({
+        result: [{ id: '1a2b3c4d5e6f7a8b9c0d1e2f3a4b5c6d', name: '我的账号' }],
+      }),
+      { status: 200, headers: { 'Content-Type': 'application/json' } },
+    );
+  }
+
   lastUpstream = { url: String(url), init, body: JSON.parse(init.body) };
   const mode = globalThis.__MODE__ || 'normal';
 
@@ -596,6 +606,11 @@ console.log('\n[12] 剩余额度：GraphQL 用量换算百分比');
   check('没 Analytics 权限 → USAGE_UNAVAILABLE', j.ok === false && j.error.code === 'USAGE_UNAVAILABLE');
   check('提示里说明要给 Token 加 Analytics 权限', /Analytics/.test(j.error.message));
   check('失败时仍下发 limit（供界面显示上限）', j.limit === 10000, j.limit);
+  check(
+    '附带诊断：Token 可见的账号列表',
+    Array.isArray(j.diag?.visible_accounts) && j.diag.requested_account === '1a2b3c4d5e6f7a8b9c0d1e2f3a4b5c6d',
+    JSON.stringify(j.diag),
+  );
 
   globalThis.__USAGE__ = 'noaccount';
   j = await (await usage()).json();

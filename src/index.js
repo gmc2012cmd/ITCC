@@ -342,6 +342,27 @@ async function getUsage(request, env) {
   if (body?.errors?.length) {
     const detail = body.errors.map((e) => e?.message || '').filter(Boolean).join('; ');
     console.error('[usage] graphql errors', detail);
+
+    // "not authorized for that account" 有两种根因，不能混为一谈：
+    //  1. Token 缺 Account Analytics: Read 权限
+    //  2. Account ID 填的不是 Token 所属账号（多账号混淆）
+    // 用同一个 Token 查它实际能访问的账号，据此给出精确指引。
+    let diag = null;
+    if (/not authorized|authz|does not have access/i.test(detail)) {
+      try {
+        const accRes = await fetch('https://api.cloudflare.com/client/v4/accounts?per_page=50', {
+          headers: { Authorization: `Bearer ${cfg.api_token}` },
+          signal: AbortSignal.timeout(6000),
+        });
+        const accBody = await accRes.json().catch(() => null);
+        const list = accBody?.result || [];
+        diag = {
+          visible_accounts: list.map((a) => ({ id: a.id, name: a.name })).slice(0, 10),
+          requested_account: cfg.account_id,
+        };
+      } catch {}
+    }
+
     return json(request, {
       ok: false,
       limit,
@@ -350,6 +371,7 @@ async function getUsage(request, env) {
         message: '当前 Token 没有 Analytics 读取权限，查不到额度。给 Token 加上「Account Analytics: Read」后重试。',
         detail: detail.slice(0, 300),
       },
+      diag,
     });
   }
 

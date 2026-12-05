@@ -486,6 +486,7 @@ function usageView() {
       ok: false,
       limit,
       error: u?.error || { code: 'NO_DATA', message: '还没有云端用量数据，点开可手动刷新。' },
+      diag: u?.diag || null,
     };
   }
 
@@ -566,10 +567,40 @@ function renderQuotaPanel(v = usageView()) {
 
   if (!v.ok) {
     const e = v.error || {};
+    const diag = v.diag;
+
+    // 诊断：Token 能看到的账号里，是否包含用户填的那个 Account ID
+    let diagBlock = '';
+    if (diag && Array.isArray(diag.visible_accounts)) {
+      const visible = diag.visible_accounts;
+      const requested = diag.requested_account;
+      const matches = visible.some((a) => a.id === requested);
+
+      if (!matches) {
+        // Token 看不到所填的 Account ID → 是账号不匹配，不是权限问题
+        const names = visible.length
+          ? visible.map((a) => `${a.name} (…${String(a.id).slice(-6)})`).join('、')
+          : '（Token 看不到任何账号）';
+        diagBlock = `
+          <div class="mt-2 rounded-lg border border-rose-200 bg-rose-50 px-2.5 py-2 leading-relaxed text-rose-800">
+            这个 Token 属于账号：${escapeHtml(names)}。<br>但你填的 Account ID 是 <span class="font-mono">${escapeHtml(String(requested))}</span>，两者对不上。
+            <span class="font-semibold">请检查是否填错了 Account ID，或 Token 是否建在了另一个 Cloudflare 账号下。</span>
+          </div>`;
+      } else {
+        // Token 能看到这个账号，但仍 not authorized → 确实是缺 Analytics 权限
+        diagBlock = `
+          <div class="mt-2 rounded-lg border border-amber-200 bg-amber-50 px-2.5 py-2 leading-relaxed text-amber-800">
+            Token 确实属于这个账号（Account ID 无误），但仍被拒绝 —— 说明是 <span class="font-semibold">缺少 Analytics 读取权限</span>。
+            去重新生成 Token，在「账户」权限里勾上 <span class="font-mono">Account Analytics: Read</span>。
+          </div>`;
+      }
+    }
+
     panel.innerHTML = `
       <div class="rounded-xl border border-slate-200 bg-white p-3.5 text-[11.5px] shadow-pop">
         ${head('<span class="text-[10.5px] text-ink-mute">云端</span>')}
         <div class="mt-2 rounded-lg border border-amber-200 bg-amber-50 px-2.5 py-2 leading-relaxed text-amber-800">${escapeHtml(e.message || '查不到用量')}</div>
+        ${diagBlock}
         <p class="mt-2 text-[10.5px] leading-relaxed text-ink-mute">
           额度来自 Cloudflare GraphQL Analytics 的账号级真实用量。查不到通常是 Token 少了
           <span class="font-mono">Account Analytics: Read</span> 权限，或 Account ID 填错。

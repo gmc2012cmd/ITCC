@@ -200,6 +200,11 @@ data: {"error":{"code":"QUOTA_EXCEEDED","message":"...","detail":"..."}}
 **额度只认云端真实数据，不做任何本机估算**：查不到时胶囊显示「额度 --」，点开写明具体原因（权限 / Account ID / 未配置），
 不会用一个估算值顶替真实值。
 
+`not authorized for that account` 这种报错有两种根因，Worker 会用同一个 Token 额外查一次 `GET /accounts` 来自动分辨：
+
+- **Token 能看到所填的 Account ID** → 确实是缺 `Account Analytics: Read`，引导重新生成 Token 加权限；
+- **Token 看不到所填的 Account ID** → 是账号不匹配（Account ID 填错，或 Token 建在了另一个 Cloudflare 账号下），引导改 Account ID，而不是去加权限。
+
 ## 四、错误处理（前端中文提示对照）
 
 | code | HTTP | 触发场景 | 用户看到 |
