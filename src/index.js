@@ -88,6 +88,9 @@ export default {
       if (url.pathname === '/api/usage' && request.method === 'GET') {
         return getUsage(request, env);
       }
+      if (url.pathname === '/api/usage/diag' && request.method === 'GET') {
+        return usageDiag(request, env);
+      }
       if (url.pathname === '/api/config' && request.method === 'GET') {
         return getConfig(request, env);
       }
@@ -343,10 +346,11 @@ async function getUsage(request, env) {
     const detail = body.errors.map((e) => e?.message || '').filter(Boolean).join('; ');
     console.error('[usage] graphql errors', detail);
 
-    // "not authorized for that account" 有两种根因，不能混为一谈：
+    // "not authorized for that account" 有多种根因，不能混为一谈：
     //  1. Token 缺 Account Analytics: Read 权限
     //  2. Account ID 填的不是 Token 所属账号（多账号混淆）
-    // 用同一个 Token 查它实际能访问的账号，据此给出精确指引。
+    //  3. Token 缺 Account Read 权限 → /accounts 列表为空，但 AI/Analytics 其实可用
+    // 用同一个 Token 查它实际能访问的账号列表，据此给出精确指引。
     let diag = null;
     if (/not authorized|authz|does not have access/i.test(detail)) {
       try {
@@ -356,11 +360,19 @@ async function getUsage(request, env) {
         });
         const accBody = await accRes.json().catch(() => null);
         const list = accBody?.result || [];
+        // accounts 列表接口要求 Account Read 权限；很多人建 Token 时没勾，
+        // 于是列表恒为空——此时"看不到任何账号"不代表账号不匹配，反而是权限缺位。
+        const listError = accBody?.errors?.length
+          ? accBody.errors.map((e) => e?.message || '').filter(Boolean).join('; ').slice(0, 200)
+          : '';
         diag = {
           visible_accounts: list.map((a) => ({ id: a.id, name: a.name })).slice(0, 10),
           requested_account: cfg.account_id,
+          accounts_list_error: listError, // 列表接口本身报错（例如缺 Account Read）
         };
-      } catch {}
+      } catch (e) {
+        diag = { visible_accounts: [], requested_account: cfg.account_id, accounts_list_error: String(e?.message || e).slice(0, 200) };
+      }
     }
 
     return json(request, {
@@ -420,6 +432,115 @@ async function getUsage(request, env) {
     delay_hint: 'Analytics 通常有 5~15 分钟延迟',
     reset_hint: '每日 UTC 00:00 重置（北京时间 08:00）',
     fetched_at: until,
+  });
+}
+
+/**
+ * GET /api/usage/diag —— 用当前已保存的 Token 逐个探测权限，明确告诉用户缺哪项。
+ *
+ * 依次检测：
+ *   1. accounts 列表接口（Account Read 权限）
+ *   2. GraphQL Analytics（Account Analytics: Read 权限）
+ *   3. Workers AI 调用（Workers AI 权限）—— 用最小 cost 的 /ai/run 测一下是否可用
+ * 每一项返回 { ok, code, detail }，前端据此渲染成表格，用户无需翻控制台。
+ */
+async function usageDiag(request, env) {
+  const cfg = await readConfig(env);
+  if (!cfg?.api_token || !cfg?.account_id) {
+    return json(
+      request,
+      { ok: false, error: { code: 'NOT_CONFIGURED', message: '尚未完成配置，无法测试令牌权限。' } },
+      412,
+    );
+  }
+
+  const auth = { Authorization: `Bearer ${cfg.api_token}` };
+  const checks = [];
+
+  // 1) 账户读取（Account Read）
+  try {
+    const r = await fetch('https://api.cloudflare.com/client/v4/accounts?per_page=50', {
+      headers: auth,
+      signal: AbortSignal.timeout(6000),
+    });
+    const b = await r.json().catch(() => null);
+    const list = b?.result || [];
+    const hasErr = Array.isArray(b?.errors) && b.errors.length;
+    checks.push({
+      key: 'account_read',
+      label: '账户读取（Account Read）',
+      ok: r.ok && !hasErr,
+      detail: hasErr
+        ? (b.errors.map((e) => e?.message || '').filter(Boolean).join('; ') || '').slice(0, 200)
+        : `可见账号 ${list.length} 个`,
+      accounts: list.map((a) => ({ id: a.id, name: a.name })).slice(0, 10),
+    });
+  } catch (e) {
+    checks.push({ key: 'account_read', label: '账户读取（Account Read）', ok: false, detail: String(e?.message || e).slice(0, 120) });
+  }
+
+  // 2) Analytics 读取（Account Analytics: Read）
+  try {
+    const now = new Date();
+    const since = new Date(Date.UTC(now.getUTCFullYear(), now.getUTCMonth(), now.getUTCDate())).toISOString();
+    const q =
+      'query{viewer{accounts(filter:{accountTag:' +
+      JSON.stringify(cfg.account_id) +
+      '}){aiInferenceAdaptiveGroups(limit:1,filter:{datetime_geq:' +
+      JSON.stringify(since) +
+      ',datetime_leq:' +
+      JSON.stringify(now.toISOString()) +
+      '}){count sum{totalNeurons}}}}}';
+    const r = await fetch(GRAPHQL_URL, {
+      method: 'POST',
+      headers: { ...auth, 'Content-Type': 'application/json' },
+      body: JSON.stringify({ query: q }),
+      signal: AbortSignal.timeout(8000),
+    });
+    const b = await r.json().catch(() => null);
+    const gerr = Array.isArray(b?.errors) && b.errors.length;
+    checks.push({
+      key: 'analytics',
+      label: '额度分析（Account Analytics: Read）',
+      ok: r.ok && !gerr,
+      detail: gerr
+        ? (b.errors.map((e) => e?.message || '').filter(Boolean).join('; ') || '').slice(0, 200)
+        : '查询成功',
+    });
+  } catch (e) {
+    checks.push({ key: 'analytics', label: '额度分析（Account Analytics: Read）', ok: false, detail: String(e?.message || e).slice(0, 120) });
+  }
+
+  // 3) Workers AI 调用（Workers AI）
+  try {
+    const r = await fetch(
+      `https://api.cloudflare.com/client/v4/accounts/${cfg.account_id}/ai/run/@cf/meta/llama-3.1-8b-instruct`,
+      {
+        method: 'POST',
+        headers: { ...auth, 'Content-Type': 'application/json' },
+        body: JSON.stringify({ messages: [{ role: 'user', content: 'ping' }], max_tokens: 1 }),
+        signal: AbortSignal.timeout(8000),
+      },
+    );
+    const b = await r.json().catch(() => null);
+    const hasErr = Array.isArray(b?.errors) && b.errors.length;
+    checks.push({
+      key: 'workers_ai',
+      label: '模型调用（Workers AI）',
+      ok: r.ok && !hasErr,
+      detail: hasErr
+        ? (b.errors.map((e) => e?.message || '').filter(Boolean).join('; ') || '').slice(0, 200)
+        : '可正常调用模型',
+    });
+  } catch (e) {
+    checks.push({ key: 'workers_ai', label: '模型调用（Workers AI）', ok: false, detail: String(e?.message || e).slice(0, 120) });
+  }
+
+  return json(request, {
+    ok: true,
+    account_id: cfg.account_id,
+    checks,
+    all_pass: checks.every((c) => c.ok),
   });
 }
 

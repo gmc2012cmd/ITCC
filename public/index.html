@@ -250,6 +250,19 @@
         </div>
       </div>
 
+      <!-- 令牌权限自检 -->
+      <div>
+        <div class="mb-1.5 flex items-center justify-between">
+          <span class="text-[12.5px] font-medium text-ink">令牌权限自检</span>
+          <button type="button" id="btnDiag"
+            class="rounded-lg bg-slate-100 px-2.5 py-1 text-[11.5px] font-medium text-ink transition hover:bg-slate-200 disabled:cursor-not-allowed disabled:opacity-60">
+            开始检测
+          </button>
+        </div>
+        <p class="mb-2 text-[11.5px] text-ink-mute">用当前已保存的 Token 逐个探测权限，无需翻控制台。</p>
+        <div id="diagResult" class="hidden space-y-1.5 rounded-xl border border-slate-200 bg-slate-50/60 p-2.5"></div>
+      </div>
+
       <!-- 高级：管理口令 -->
       <div id="advWrap" class="hidden">
         <label for="adminToken" class="mb-1.5 block text-[12.5px] font-medium text-ink">管理口令（可选）</label>

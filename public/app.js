@@ -575,23 +575,39 @@ function renderQuotaPanel(v = usageView()) {
       const visible = diag.visible_accounts;
       const requested = diag.requested_account;
       const matches = visible.some((a) => a.id === requested);
+      const listErr = diag.accounts_list_error;
 
-      if (!matches) {
-        // Token 看不到所填的 Account ID → 是账号不匹配，不是权限问题
-        const names = visible.length
-          ? visible.map((a) => `${a.name} (…${String(a.id).slice(-6)})`).join('、')
-          : '（Token 看不到任何账号）';
-        diagBlock = `
-          <div class="mt-2 rounded-lg border border-rose-200 bg-rose-50 px-2.5 py-2 leading-relaxed text-rose-800">
-            这个 Token 属于账号：${escapeHtml(names)}。<br>但你填的 Account ID 是 <span class="font-mono">${escapeHtml(String(requested))}</span>，两者对不上。
-            <span class="font-semibold">请检查是否填错了 Account ID，或 Token 是否建在了另一个 Cloudflare 账号下。</span>
-          </div>`;
-      } else {
+      if (matches) {
         // Token 能看到这个账号，但仍 not authorized → 确实是缺 Analytics 权限
         diagBlock = `
           <div class="mt-2 rounded-lg border border-amber-200 bg-amber-50 px-2.5 py-2 leading-relaxed text-amber-800">
             Token 确实属于这个账号（Account ID 无误），但仍被拒绝 —— 说明是 <span class="font-semibold">缺少 Analytics 读取权限</span>。
             去重新生成 Token，在「账户」权限里勾上 <span class="font-mono">Account Analytics: Read</span>。
+          </div>`;
+      } else if (!visible.length) {
+        // 列表为空：可能是账号不匹配，也可能是缺 Account Read 权限导致列表查不到
+        if (listErr && /not authorized|permission|authz|denied/i.test(listErr)) {
+          // 列表接口也回"没权限"→ 明确是 Token 权限不足，不是账号填错
+          diagBlock = `
+            <div class="mt-2 rounded-lg border border-amber-200 bg-amber-50 px-2.5 py-2 leading-relaxed text-amber-800">
+              连账号列表接口都被拒（缺 <span class="font-mono">Account Read</span> 权限），所以无法比对账号归属。
+              但能正常对话说明 Token 对 AI 是有效的。<span class="font-semibold">请在 Token 权限里补勾「账户」的 <span class="font-mono">Account Analytics: Read</span>（以及 <span class="font-mono">Account Read</span>）后重试。</span>
+            </div>`;
+        } else {
+          // 列表接口没报错却返回空 → 这个 Token 下确实没有任何账号，多半账号不匹配/Token 建错账号
+          diagBlock = `
+            <div class="mt-2 rounded-lg border border-rose-200 bg-rose-50 px-2.5 py-2 leading-relaxed text-rose-800">
+              这个 Token 看不到任何账号，但你填的 Account ID 是 <span class="font-mono">${escapeHtml(String(requested))}</span>。
+              <span class="font-semibold">请确认 Account ID 是否填错，或这个 Token 是否建在了另一个 Cloudflare 账号下。</span>
+            </div>`;
+        }
+      } else {
+        // 能看到其他账号，但都不含所填 ID → 明确是账号不匹配
+        const names = visible.map((a) => `${a.name} (…${String(a.id).slice(-6)})`).join('、');
+        diagBlock = `
+          <div class="mt-2 rounded-lg border border-rose-200 bg-rose-50 px-2.5 py-2 leading-relaxed text-rose-800">
+            这个 Token 能看到账号：${escapeHtml(names)}。<br>但你填的 Account ID 是 <span class="font-mono">${escapeHtml(String(requested))}</span>，两者对不上。
+            <span class="font-semibold">请把 Account ID 改成上面列出的某个，或换成对应账号的 Token。</span>
           </div>`;
       }
     }
@@ -1177,6 +1193,65 @@ function showSaveMsg(text, ok) {
   msg.textContent = text;
 }
 
+/** 令牌权限自检：逐项探测，把结果渲染成表格 */
+async function runTokenDiag() {
+  const btn = $('btnDiag');
+  const box = $('diagResult');
+  btn.disabled = true;
+  btn.textContent = '检测中…';
+  box.classList.remove('hidden');
+  box.innerHTML = `<div class="flex items-center gap-2 text-[11.5px] text-ink-mute"><span class="h-3.5 w-3.5 animate-spin rounded-full border-2 border-slate-300 border-t-brand-600"></span>正在探测三项权限…</div>`;
+
+  try {
+    const res = await fetch('/api/usage/diag');
+    const data = await res.json().catch(() => null);
+
+    if (!data?.ok) {
+      box.innerHTML = `<div class="rounded-lg border border-rose-200 bg-rose-50 px-2.5 py-2 text-[11.5px] text-rose-800">${escapeHtml(data?.error?.message || '检测失败，请先保存配置')}</div>`;
+      return;
+    }
+
+    const checks = data.checks || [];
+    const rows = checks
+      .map((c) => {
+        const ok = c.ok;
+        const icon = ok ? '✓' : '✗';
+        const color = ok
+          ? 'border-emerald-200 bg-emerald-50 text-emerald-800'
+          : 'border-rose-200 bg-rose-50 text-rose-800';
+        const detail = c.detail
+          ? `<div class="mt-0.5 break-all text-[10.5px] leading-relaxed ${ok ? 'text-emerald-700/80' : 'text-rose-700/90'}">${escapeHtml(String(c.detail))}</div>`
+          : '';
+        // 账户读取项附上可见账号列表，帮用户判断是否填错 Account ID
+        let accounts = '';
+        if (c.key === 'account_read' && Array.isArray(c.accounts) && c.accounts.length) {
+          accounts = `<div class="mt-1 text-[10.5px] leading-relaxed text-ink-mute">${c.accounts
+            .map((a) => `${escapeHtml(a.name)} · <span class="font-mono">…${escapeHtml(String(a.id).slice(-6))}</span>`)
+            .join('<br>')}</div>`;
+        }
+        return `<div class="rounded-lg border px-2.5 py-2 text-[11.5px] ${color}">
+          <div class="flex items-center gap-1.5 font-medium">
+            <span class="grid h-4 w-4 shrink-0 place-items-center rounded-full ${ok ? 'bg-emerald-500' : 'bg-rose-500'} text-[10px] font-bold text-white">${icon}</span>
+            ${escapeHtml(c.label)}
+          </div>
+          ${detail}${accounts}
+        </div>`;
+      })
+      .join('');
+
+    const head = data.all_pass
+      ? `<div class="rounded-lg border border-emerald-200 bg-emerald-50 px-2.5 py-2 text-[11.5px] font-medium text-emerald-800">全部通过，额度应可正常查询。</div>`
+      : `<div class="rounded-lg border border-amber-200 bg-amber-50 px-2.5 py-2 text-[11.5px] leading-relaxed text-amber-800">有未通过的项：对照下表去 Cloudflare 控制台重新生成 Token，把缺的权限勾上即可。</div>`;
+
+    box.innerHTML = head + rows;
+  } catch (e) {
+    box.innerHTML = `<div class="rounded-lg border border-rose-200 bg-rose-50 px-2.5 py-2 text-[11.5px] text-rose-800">网络异常：${escapeHtml(String(e?.message || e))}</div>`;
+  } finally {
+    btn.disabled = false;
+    btn.textContent = '重新检测';
+  }
+}
+
 /* ============================ 初始化 ============================ */
 
 const SUGGESTIONS = [
@@ -1281,6 +1356,8 @@ async function bootstrap() {
     if (e.target.closest('[data-refresh-usage]')) loadUsage(true);
     if (e.target.closest('[data-open-settings]')) openSettings();
   });
+
+  $('btnDiag').addEventListener('click', runTokenDiag);
 
   $('btnEye').addEventListener('click', () => {
     const inp = $('apiToken');
