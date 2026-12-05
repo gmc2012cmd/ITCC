@@ -58,6 +58,36 @@ function sseResponse(chunks) {
 }
 
 globalThis.fetch = async (url, init) => {
+  const u = String(url);
+  if (u.includes('/graphql')) {
+    globalThis.__LAST_USAGE_BODY__ = init?.body;
+    const mode = globalThis.__USAGE__ || 'ok';
+    const jsonRes = (o) => new Response(JSON.stringify(o), { status: 200, headers: { 'Content-Type': 'application/json' } });
+    if (mode === 'noauth') return jsonRes({ errors: [{ message: 'not authorized for that account' }] });
+    if (mode === 'noaccount') return jsonRes({ data: { viewer: { accounts: [] } } });
+    if (mode === 'empty') {
+      return jsonRes({ data: { viewer: { accounts: [{ aiInferenceAdaptiveGroups: [] }] } } });
+    }
+    return jsonRes({
+      data: {
+        viewer: {
+          accounts: [
+            {
+              aiInferenceAdaptiveGroups: [
+                { count: 12, sum: { totalNeurons: 800 }, dimensions: { modelId: '@cf/openai/gpt-oss-20b' } },
+                {
+                  count: 30,
+                  sum: { totalNeurons: 3200.5 },
+                  dimensions: { modelId: '@cf/meta/llama-3.1-8b-instruct' },
+                },
+              ],
+            },
+          ],
+        },
+      },
+    });
+  }
+
   lastUpstream = { url: String(url), init, body: JSON.parse(init.body) };
   const mode = globalThis.__MODE__ || 'normal';
 
@@ -256,7 +286,10 @@ console.log('\n[5] 对话：Cloudflare 原生格式 & length 截断提示');
     }),
   );
   const done = frames.find((f) => f.done);
-  check('finish_reason=length 带中文提示', done?.finish_reason === 'length' && /长度上限/.test(done.notice || ''));
+  check(
+    'finish_reason=length 带中文提示',
+    done?.finish_reason === 'length' && /输出上限/.test(done.notice || '') && /继续生成/.test(done.notice || ''),
+  );
 }
 
 console.log('\n[6] 错误翻译成中文');
@@ -382,20 +415,30 @@ console.log('\n[9] 上下文：携带 / 裁轮 / 预算 / 角色过滤');
 
   const envTight = { ...env, MAX_CONTEXT_ROUNDS: '6', MAX_CONTEXT_CHARS: '6' };
   frames = await readFrames(
+    await sendChat({ message: 'hi', history: hist, context_rounds: 4 }, envTight),
+  );
+  check('预算再紧也保留最新一轮，请求仍合法', lastUpstream.body.messages.length === 4, lastUpstream.body.messages.length);
+  check('被预算丢掉旧消息 → trimmed=true', frames.find((f) => f.context)?.context.trimmed === true);
+
+  // 单条超长：保头保尾（续写代码要靠结尾那段，只留开头等于没留）
+  const envMsgCap = { ...env, MAX_CONTEXT_MSG_CHARS: '1000', MAX_CONTEXT_CHARS: '100000' };
+  await (
     await sendChat(
       {
-        message: 'hi',
+        message: '接着写',
         history: [
-          { role: 'user', content: '很长的问题一段' },
-          { role: 'assistant', content: '很长的回答一段' },
+          { role: 'user', content: '问题' },
+          { role: 'assistant', content: '头'.repeat(600) + '中'.repeat(3000) + '尾'.repeat(600) },
         ],
-        context_rounds: 4,
+        context_rounds: 2,
       },
-      envTight,
-    ),
-  );
-  check('预算不足 → 历史全丢、请求仍合法', lastUpstream.body.messages.length === 2);
-  check('trimmed 标记为 true', frames.find((f) => f.context)?.context.trimmed === true);
+      envMsgCap,
+    )
+  ).text();
+  const longMsg = lastUpstream.body.messages.find((m) => m.role === 'assistant')?.content || '';
+  check('超长消息被压到上限附近', longMsg.length < 1300, longMsg.length);
+  check('超长消息保住了结尾（续写才接得上）', longMsg.endsWith('尾'));
+  check('超长消息标了省略', /省略 \d+ 字/.test(longMsg));
 
   await (
     await sendChat({
@@ -474,6 +517,88 @@ console.log('\n[10] 推理模型：思考流 / 空气泡 / 数组正文');
     })
   ).text();
   check('非推理模型不带 reasoning_effort', !('reasoning_effort' in lastUpstream.body));
+}
+
+console.log('\n[11] 输出预算：推理模型单独一档');
+{
+  globalThis.__MODE__ = 'openai-stream';
+
+  const frames = await readFrames(
+    await call('/api/chat', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ message: 'hi', model: '@cf/openai/gpt-oss-20b' }),
+    }),
+  );
+  check('gpt-oss 默认输出上限 4096', lastUpstream.body.max_tokens === 4096, lastUpstream.body.max_tokens);
+  check('limits 帧带 max_output', frames.find((f) => f.limits)?.limits.max_output === 4096);
+
+  await (
+    await call('/api/chat', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ message: 'hi', model: '@cf/meta/llama-3.1-8b-instruct' }),
+    })
+  ).text();
+  check('普通模型仍用 MAX_OUTPUT_TOKENS=1024', lastUpstream.body.max_tokens === 1024, lastUpstream.body.max_tokens);
+
+  const envLoose = { ...env, MAX_OUTPUT_TOKENS_REASONING: '8192' };
+  await (
+    await worker.fetch(
+      new Request('https://x.dev/api/chat', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ message: 'hi', model: '@cf/openai/gpt-oss-20b' }),
+      }),
+      envLoose,
+      {},
+    )
+  ).text();
+  check('MAX_OUTPUT_TOKENS_REASONING 可覆盖', lastUpstream.body.max_tokens === 8192, lastUpstream.body.max_tokens);
+}
+
+console.log('\n[12] 剩余额度：GraphQL 用量换算百分比');
+{
+  const usage = (e = env) => worker.fetch(new Request('https://x.dev/api/usage'), e, {});
+
+  globalThis.__USAGE__ = 'ok';
+  let j = await (await usage()).json();
+  check('ok=true', j.ok === true);
+  check('两个模型合计 4000.5 neurons', j.used === 4000.5, j.used);
+  check('剩余 60%', j.percent_left === 60, j.percent_left);
+  check('剩余额度数值正确', j.remaining === 5999.5, j.remaining);
+  check('按消耗排序，最大消耗在前', j.models[0]?.model === '@cf/meta/llama-3.1-8b-instruct', JSON.stringify(j.models));
+  const todayUtc = new Date().toISOString().slice(0, 10);
+  check(
+    '查询窗口是 UTC 当天零点',
+    String(globalThis.__LAST_USAGE_BODY__).includes(`${todayUtc}T00:00:00.000Z`),
+    String(globalThis.__LAST_USAGE_BODY__).slice(0, 200),
+  );
+  check(
+    '查询带上了 account_id',
+    String(globalThis.__LAST_USAGE_BODY__).includes('1a2b3c4d5e6f7a8b9c0d1e2f3a4b5c6d'),
+  );
+
+  globalThis.__USAGE__ = 'empty';
+  j = await (await usage()).json();
+  check('有权限但当天没用量 → 已用 0 / 剩余 100%', j.ok === true && j.used === 0 && j.percent_left === 100);
+
+  globalThis.__USAGE__ = 'noauth';
+  j = await (await usage()).json();
+  check('没 Analytics 权限 → USAGE_UNAVAILABLE', j.ok === false && j.error.code === 'USAGE_UNAVAILABLE');
+  check('提示里说明要给 Token 加 Analytics 权限', /Analytics/.test(j.error.message));
+
+  globalThis.__USAGE__ = 'noaccount';
+  j = await (await usage()).json();
+  check('account 查不到 → BAD_ACCOUNT', j.ok === false && j.error.code === 'BAD_ACCOUNT');
+
+  globalThis.__USAGE__ = 'ok';
+  j = await (await usage({ ...env, NEURON_DAILY_LIMIT: '2000' })).json();
+  check('超额 → 剩余 0% + over_quota', j.percent_left === 0 && j.over_quota === true, JSON.stringify(j));
+
+  const r = await usage({ ...env, DB: makeDB() });
+  const j2 = await r.json();
+  check('未配置 → 412 NOT_CONFIGURED', r.status === 412 && j2.error.code === 'NOT_CONFIGURED');
 }
 
 console.log(`\n结果：${pass} 通过，${fail} 失败\n`);

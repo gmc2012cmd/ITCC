@@ -4,6 +4,8 @@
 **上下文可调** —— 默认带回最近 4 轮对话（可在输入框下方切换 0/2/4/6/8 轮），
 切成 0 就退化为「无记忆」：请求只发「系统提示 + 当前这一句」，最省 Token。
 后端另有轮数与字数硬上限，前端调大也突破不了。
+被输出上限截断时，气泡下方有「继续生成」，从断点接着写并拼回同一条回复。
+顶栏还有一枚「剩余 N%」圆环，显示今日免费 Neurons 额度还剩多少。
 
 ```
 .
@@ -43,7 +45,7 @@ npx wrangler deploy
 ```bash
 npx wrangler d1 execute ai_chat_db --local --file=./schema.sql
 npm run dev          # http://localhost:8787
-node scripts/selftest.mjs   # 纯逻辑自测，55 项
+node scripts/selftest.mjs   # 纯逻辑自测，75 项
 ```
 
 ### 可选：给配置页加把锁
@@ -88,6 +90,7 @@ ON CONFLICT(id) DO UPDATE SET
 | 方法 | 路径 | 说明 |
 |---|---|---|
 | GET | `/api/models` | 模型列表（含默认模型） |
+| GET | `/api/usage` | 今日已用 Neurons + 剩余百分比（走 GraphQL Analytics） |
 | GET | `/api/config` | 是否已配置；`account_id` 明文返回，**Token 打码** |
 | POST | `/api/config` | 保存/更新；`api_token` 传空串表示沿用旧值 |
 | POST | `/api/chat` | 对话（可带最近 N 轮上下文），返回 `text/event-stream` |
@@ -133,16 +136,17 @@ https://api.cloudflare.com/client/v4/accounts/{account_id}/ai/v1/chat/completion
 {
   model,
   messages: [{role:'system',...}, ...ctx.messages, {role:'user', content: message}],
-  stream: true, temperature: 0.7, max_tokens: 1024
+  stream: true, temperature: 0.7, max_tokens: 2048   // 推理模型走 4096，见下文
 }
 ```
 
-上下文裁剪在 Worker 里做，规则见 `buildContext()`：按轮数切最近 N 轮 → 按字数预算从最新往回累加 → 保证以 `user` 开头 → 单条超 2000 字截断。前端多要也压回 `MAX_CONTEXT_ROUNDS`，改 `context_rounds: 0` 就是纯无记忆。
+上下文裁剪在 Worker 里做，规则见 `buildContext()`：按轮数切最近 N 轮 → 按字数预算从最新往回累加 → 保证以 `user` 开头 → 单条超 `MAX_CONTEXT_MSG_CHARS` 时**保头保尾**截断（中间标「此处省略 N 字」）。**最新一轮无论超没超预算都保留**，否则"接着上一问"会失忆。前端多要也压回 `MAX_CONTEXT_ROUNDS`，传 `context_rounds: 0` 就是纯无记忆。
 
-返回的 SSE 已经归一化，前端只需要认 6 种帧：
+返回的 SSE 已经归一化，前端只需要认 7 种帧：
 
 ```
-data: {"context":{"enabled":true,"rounds":4,"chars":312,"trimmed":false}}   // 首帧，本次实际带了多少
+data: {"context":{"enabled":true,"rounds":4,"chars":312,"trimmed":false,"limit_rounds":6}}   // 首帧，本次实际带了多少
+data: {"limits":{"max_output":4096,"reasoning":false}}      // 本次输出上限（按模型自动分配）
 data: {"reasoning":"先分析题意…"}                     // 推理模型的思考增量（gpt-oss）
 data: {"delta":"你"}                                  // 正文增量
 data: {"usage":{"prompt_tokens":12,"completion_tokens":5,"total_tokens":17}}
@@ -153,9 +157,45 @@ data: {"error":{"code":"QUOTA_EXCEEDED","message":"...","detail":"..."}}
 归一化的意义：Cloudflare 的 `@cf/*` 模型有时回 OpenAI 兼容格式 `choices[0].delta.content`，
 有时回原生格式 `{response:"..."}`，`content` 还可能是 `[{type:"text",text:"..."}]` 数组；
 推理模型（gpt-oss）的思考走 `delta.reasoning_content`，**不解析它就会得到"空气泡"** ——
-模型把 max_tokens 全用在思考上，正文一个字都没有。Worker 把这些形态全部收敛成上面 6 种帧。
+模型把 max_tokens 全用在思考上，正文一个字都没有。Worker 把这些形态全部收敛成上面 7 种帧。
+
+### 被输出上限截断时（`finish_reason: "length"`）
+
+推理模型的思考也计入 `max_tokens`，长代码题顶到上限是常态。现在有两层兜底：
+
+1. **输出预算分层**：`MAX_OUTPUT_TOKENS`（普通模型，默认 2048）与 `MAX_OUTPUT_TOKENS_REASONING`（gpt-oss，默认 4096）分开；gpt-oss 另外自动带 `reasoning_effort: low`，少想一点、多写一点。
+2. **「继续生成」按钮**：被截断的气泡 meta 行会出现「继续生成」。点一下把已生成内容当上文，让模型从断点接着写，**拼回同一个气泡**；历史里也只保留一条 assistant（不会多出一轮"请继续"白占上下文），再截断就再点一次。
+
+判定依据是 `done` 帧里的 `finish_reason === "length"`，不是前端自己数 token。
+代码块被截在中间也没关系：渲染时会自动补一个收尾 ` ``` `，续写后仍是同一个 `<pre>`。
 
 ---
+
+### GET /api/usage（顶栏「剩余 N%」的数据源）
+
+```json
+{
+  "ok": true,
+  "day": "2026-12-05",
+  "used": 4123.5,
+  "limit": 10000,
+  "remaining": 5876.5,
+  "percent_used": 41.2,
+  "percent_left": 58.8,
+  "calls": 27,
+  "models": [{ "model": "@cf/meta/llama-3.1-8b-instruct", "neurons": 3123.5, "calls": 21 }],
+  "over_quota": false
+}
+```
+
+数据来自 GraphQL Analytics 的 `aiInferenceAdaptiveGroups`（dashboard 上的「Neurons used today」就是这张表），
+窗口是 **UTC 当天 00:00 → 现在**，额度按 UTC 日重置（北京时间早上 8 点）。
+
+三个前提，缺一个就查不到：
+
+1. **Token 要有 `Account Analytics: Read` 权限**。没有时 Cloudflare 返回的是 HTTP 200 + `errors`，Worker 会翻译成 `USAGE_UNAVAILABLE`，弹层里直接点名该权限 —— **绝不会编一个 0**。
+2. Analytics **有 5~15 分钟延迟**，刚聊完不一定立刻上涨，别以为是没扣。
+3. 这是**免费额度参考值**，不是账单：Paid 计划超过 10000 仍继续计费，`percent_left` 会停在 0（`over_quota: true`）。
 
 ## 四、错误处理（前端中文提示对照）
 
@@ -179,15 +219,18 @@ data: {"error":{"code":"QUOTA_EXCEEDED","message":"...","detail":"..."}}
 - **`max_tokens` 不被支持时**：上游返回 400 且提到 `max_tokens`，会自动去掉该字段重试一次。
 - 所有错误都带 `detail`（截断后的上游原文），前端折叠在「查看上游详情」里，方便排查又不吓用户。
 
-### 省额度相关的三个开关（`wrangler.toml` 的 `[vars]`）
+### 省额度 / 调输出长度的开关（`wrangler.toml` 的 `[vars]`）
 
 | 变量 | 默认 | 作用 |
 |---|---|---|
-| `MAX_OUTPUT_TOKENS` | `2048` | 单次回复上限，调小最省；**低于 1024 时推理模型很容易只剩思考没有正文** |
+| `MAX_OUTPUT_TOKENS` | `2048` | 普通模型单次回复上限，调小最省 |
+| `MAX_OUTPUT_TOKENS_REASONING` | `4096` | 推理模型（gpt-oss）上限；思考 token 也算在里面，低于 2048 基本等于"只想不写" |
 | `MAX_INPUT_CHARS` | `4000` | 单次提问字数上限 |
 | `MAX_CONTEXT_ROUNDS` | `8` | 最多回带几轮；前端选择器最高 8 轮，超出被服务端压回 |
-| `MAX_CONTEXT_CHARS` | `6000` | 历史总字符预算，超出从最旧的开始丢 |
+| `MAX_CONTEXT_CHARS` | `12000` | 历史总字符预算，超出从最旧的开始丢（最新一轮必留） |
+| `MAX_CONTEXT_MSG_CHARS` | `4000` | 单条历史消息上限，超长时保头保尾截断 |
 | `REASONING_EFFORT` | `low` | 仅对 gpt-oss 生效（low/medium/high，留空=不发送）；档位越高越聪明但越吃额度 |
+| `NEURON_DAILY_LIMIT` | `10000` | 免费 Neurons 额度，用来把用量换算成「剩余百分比」；Paid 计划可以按实际配额改 |
 
 改完 `wrangler.toml` 要重新部署才生效（双击 `update.bat` 或 `npx wrangler deploy`）。
 上下文每多一轮，token 大约多一倍本轮问答量——觉得额度紧张就把默认轮数调到 2，或者直接切「无记忆」。
@@ -220,11 +263,20 @@ export const onRequest = (ctx) => worker.fetch(ctx.request, ctx.env, ctx);
 
 **Q: 为什么 gpt-oss 的回复是空的 / 只有一坨"思考过程"？**
 它是推理模型，思考也占 `max_tokens`。旧版卡 1024 token 时，一道长题目光思考就烧完额度，正文为空 —— 界面表现为只有一个头像的空气泡。
-现在做了三件事：思考流单独走 `reasoning` 帧并渲染成可折叠的「思考过程」；`MAX_OUTPUT_TOKENS` 默认提到 2048；给 gpt-oss 自动带 `reasoning_effort: low`。
-如果仍出现这种情况，把 `MAX_OUTPUT_TOKENS` 调到 4096，或直接换 Llama 3.3 70B —— 长题写代码它更稳。
+现在做了三件事：思考流单独走 `reasoning` 帧并渲染成可折叠的「思考过程」；推理模型默认 `MAX_OUTPUT_TOKENS_REASONING=4096`；给 gpt-oss 自动带 `reasoning_effort: low`。
+如果仍出现这种情况，把 `MAX_OUTPUT_TOKENS_REASONING` 调到 8192，或直接换 Llama 3.3 70B —— 长题写代码它更稳。
+
+**Q: 回答写到一半被截断了（`输出 4096` 顶满）？**
+点气泡下方「继续生成」，会从断点接着写并拼回同一条回复，不用重新提问、也不会多占一轮上下文。治本则是调大 `MAX_OUTPUT_TOKENS_REASONING`（代价是更多 Neurons），或对长代码题换 Llama 3.3 70B。
 
 **Q: 长题目贴进去，用户气泡占满整屏怎么办？**
 这是 `whitespace-pre-wrap` 原样显示你的输入，`max-w-[85%]` 已经限宽。只是内容太长，滚动看即可，不是渲染问题。
+
+**Q: 顶栏为什么显示「额度 --」？**
+查不到用量。九成是 Token 少了 `Account Analytics: Read` 权限——建 Token 时在 Account 那一栏勾上它（不影响 Workers AI 推理权限）。点开弹层会写明具体原因，改完 Token 在设置里保存一次就会自动重查。
+
+**Q: 剩余百分比和 Cloudflare 控制台对不上？**
+口径是 UTC 当天、且 Analytics 有 5~15 分钟延迟；控制台可能按你本地时区展示，也可能已经包含了刚发生的调用。这是参考值，不是账单余额。
 
 **Q: 报 429/额度不足但控制台看起来没用多少？**
 Workers AI 免费额度按 Neurons 计，70B 模型消耗远高于 8B。可在控制台 Workers AI 页面看当日用量；代码里 `MAX_OUTPUT_TOKENS` 也是主要开关。
@@ -233,10 +285,10 @@ Workers AI 免费额度按 Neurons 计，70B 模型消耗远高于 8B。可在�
 `localStorage`（key `cfchat.history`），最多 60 条，用于界面展示和拼装上下文；轮数偏好存在 `cfchat.context`。后端不落库、不持久化。点「新对话」会清空界面历史，下一条消息自然就没有上下文了。
 
 **Q: 会不会因为带上下文把额度烧光？**
-不会失控：轮数有 `MAX_CONTEXT_ROUNDS`、字数有 `MAX_CONTEXT_CHARS` 双保险，超出自动从最旧的丢。默认 4 轮、6000 字，普通对话每次多几百到一两千 token。想更省就切「无记忆」。
+不会失控：轮数有 `MAX_CONTEXT_ROUNDS`、字数有 `MAX_CONTEXT_CHARS` 双保险，超出自动从最旧的丢。默认 4 轮、12000 字，普通对话每次多几百到一两千 token。想更省就切「无记忆」。
 
 **Q: 带上下文后模型好像"记错了"？**
-`history` 是从界面历史里取的，如果你中途删改过某条消息，或切过模型，历史仍然是原样传递的。排查时看气泡上的「上下文 N 轮 / 已裁剪」标记，再对照 `MAX_CONTEXT_CHARS` 是否把关键那轮裁掉了。
+`history` 是从界面历史里取的，如果你中途删改过某条消息，或切过模型，历史仍然是原样传递的。排查时看气泡上的 `上下文 2/6 轮 · 已裁剪` 标记（前面是实际带上的轮数、后面是你选的轮数），再对照 `MAX_CONTEXT_CHARS` 是否把关键那轮裁掉了。
 
 **Q: 想加会话统计？**
 `schema.sql` 底部有注释掉的 `chat_log` 表，取消注释后建表，在 `chat()` 里插一条即可（注意别把用户内容明文长期存，按需脱敏）。

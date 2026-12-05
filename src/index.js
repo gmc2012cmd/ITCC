@@ -43,9 +43,23 @@ const SYSTEM_PROMPT =
   '你是一个专业、简洁的中文 AI 助手。回答使用 Markdown 排版，代码放在带语言标注的代码块中。不确定的信息请直接说明不确定，不要编造。';
 
 const DEFAULT_MAX_INPUT = 4000;
-const DEFAULT_MAX_OUTPUT = 2048; // 1024 对推理模型/代码生成太紧，容易只剩思考没有正文
+const DEFAULT_MAX_OUTPUT = 2048; // 普通模型：够一段完整回答
+// 推理模型（gpt-oss）的思考 token 也算在 max_tokens 里，2048 常常"想完就没了"，
+// 长代码题会被硬截断，所以单独给一档更大的预算
+const DEFAULT_MAX_OUTPUT_REASONING = 4096;
 const DEFAULT_MAX_ROUNDS = 8; // 最多回带几轮（1 轮 = 1 问 + 1 答），与前端选择器上限一致
-const DEFAULT_MAX_CONTEXT_CHARS = 6000; // 历史消息总字数预算，超出就从最旧的开始丢
+const DEFAULT_MAX_CONTEXT_CHARS = 12000; // 历史消息总字数预算，超出就从最旧的开始丢
+const DEFAULT_MAX_CONTEXT_MSG = 4000; // 单条历史消息上限（超长"保头保尾"截断）
+
+// Workers AI 免费额度：每账号每天 1 万 Neurons（按 UTC 日结算）。
+// 这是"参考值"而不是账单：Paid 计划超额后会继续计费，不会停在 100%。
+const DEFAULT_NEURON_LIMIT = 10000;
+const GRAPHQL_URL = 'https://api.cloudflare.com/client/v4/graphql';
+
+/** 推理模型判定：这些模型的思考过程会计入输出上限 */
+function isReasoningModel(model) {
+  return /gpt-oss|o3|o4-mini|deepseek-r1/i.test(String(model || ''));
+}
 
 /* ------------------------------ 入口 ------------------------------ */
 
@@ -66,6 +80,9 @@ export default {
     try {
       if (url.pathname === '/api/models' && request.method === 'GET') {
         return getModels(request, env);
+      }
+      if (url.pathname === '/api/usage' && request.method === 'GET') {
+        return getUsage(request, env);
       }
       if (url.pathname === '/api/config' && request.method === 'GET') {
         return getConfig(request, env);
@@ -223,6 +240,147 @@ async function saveConfig(request, env) {
   });
 }
 
+/* --------------------------- 剩余额度（Neurons）--------------------------- */
+
+const round1 = (n) => Math.round(n * 10) / 10;
+
+/**
+ * GET /api/usage —— 查今天（UTC）用掉多少 Neurons，换算成剩余百分比。
+ *
+ * 数据源：GraphQL Analytics 的 aiInferenceAdaptiveGroups（dashboard 的
+ * "Neurons used today" 就是这张表）。需要 Token 具备 Account Analytics: Read，
+ * 没这个权限时 Cloudflare 会回 errors（HTTP 仍 200），这里翻译成 USAGE_UNAVAILABLE，
+ * 绝不编一个 0 出来。
+ */
+async function getUsage(request, env) {
+  const cfg = await readConfig(env);
+  if (!cfg?.api_token || !cfg?.account_id) {
+    return json(
+      request,
+      { ok: false, error: { code: 'NOT_CONFIGURED', message: '尚未完成配置，无法查询额度。' } },
+      412,
+    );
+  }
+
+  const limit = toInt(env.NEURON_DAILY_LIMIT, DEFAULT_NEURON_LIMIT, 1, 100000000);
+
+  // 统计口径是 UTC 当天（免费额度按 UTC 日重置）
+  const now = new Date();
+  const since = new Date(Date.UTC(now.getUTCFullYear(), now.getUTCMonth(), now.getUTCDate())).toISOString();
+  const until = now.toISOString();
+
+  // 直接内联字面量而不是 GraphQL 变量：Time 标量在不同 schema 版本里名字不稳，
+  // account_id 又已经过 32 位十六进制校验，不存在注入面。
+  const query =
+    'query{viewer{accounts(filter:{accountTag:' +
+    JSON.stringify(cfg.account_id) +
+    '}){aiInferenceAdaptiveGroups(limit:100,filter:{datetime_geq:' +
+    JSON.stringify(since) +
+    ',datetime_leq:' +
+    JSON.stringify(until) +
+    '}){count sum{totalNeurons} dimensions{modelId}}}}}';
+
+  let res;
+  try {
+    res = await fetch(GRAPHQL_URL, {
+      method: 'POST',
+      headers: {
+        Authorization: `Bearer ${cfg.api_token}`,
+        'Content-Type': 'application/json',
+      },
+      body: JSON.stringify({ query }),
+      signal: AbortSignal.timeout(8000),
+    });
+  } catch (err) {
+    console.error('[usage] fetch failed', err?.message);
+    return json(request, {
+      ok: false,
+      error: {
+        code: 'USAGE_UNAVAILABLE',
+        message: '查询额度超时或网络异常，稍后重试。',
+        detail: String(err?.message || err),
+      },
+    });
+  }
+
+  const raw = await res.text();
+  let body = null;
+  try {
+    body = JSON.parse(raw);
+  } catch {}
+
+  if (res.status === 401 || res.status === 403) {
+    return json(request, {
+      ok: false,
+      error: {
+        code: 'AUTH_FAILED',
+        message: 'API Token 无效或权限不足，无法查询额度。',
+        detail: raw.slice(0, 300),
+      },
+    });
+  }
+
+  // GraphQL 的"没权限"是 HTTP 200 + errors，必须单独认
+  if (body?.errors?.length) {
+    const detail = body.errors.map((e) => e?.message || '').filter(Boolean).join('; ');
+    console.error('[usage] graphql errors', detail);
+    return json(request, {
+      ok: false,
+      error: {
+        code: 'USAGE_UNAVAILABLE',
+        message: '当前 Token 没有 Analytics 读取权限，查不到额度。给 Token 加上「Account Analytics: Read」后重试。',
+        detail: detail.slice(0, 300),
+      },
+    });
+  }
+
+  const accounts = body?.data?.viewer?.accounts;
+  if (!Array.isArray(accounts) || !accounts.length) {
+    return json(request, {
+      ok: false,
+      error: {
+        code: 'BAD_ACCOUNT',
+        message: '查不到这个 Account 的用量，Account ID 可能填错了。',
+        detail: raw.slice(0, 300),
+      },
+    });
+  }
+
+  const groups = accounts[0]?.aiInferenceAdaptiveGroups || [];
+  let used = 0;
+  let calls = 0;
+  const models = [];
+  for (const g of groups) {
+    const n = Number(g?.sum?.totalNeurons) || 0;
+    const c = Number(g?.count) || 0;
+    used += n;
+    calls += c;
+    if (n > 0) models.push({ model: g?.dimensions?.modelId || '未知模型', neurons: round1(n), calls: c });
+  }
+  used = round1(used);
+  models.sort((a, b) => b.neurons - a.neurons);
+
+  const percentUsed = limit > 0 ? Math.min(999, (used / limit) * 100) : 0;
+  const percentLeft = Math.max(0, round1(100 - percentUsed));
+
+  return json(request, {
+    ok: true,
+    day: since.slice(0, 10),
+    used,
+    limit,
+    remaining: Math.max(0, round1(limit - used)),
+    percent_used: round1(percentUsed),
+    percent_left: percentLeft,
+    calls,
+    models: models.slice(0, 3),
+    over_quota: used >= limit,
+    // Analytics 有几分钟延迟，界面上要如实说明，别让用户以为"用了没算"
+    delay_hint: 'Analytics 通常有 5~15 分钟延迟',
+    reset_hint: '每日 UTC 00:00 重置（北京时间 08:00）',
+    fetched_at: until,
+  });
+}
+
 /* --------------------------- 核心：对话 --------------------------- */
 
 function aiEndpoint(accountId) {
@@ -239,31 +397,46 @@ function toInt(value, fallback, min, max) {
  * 裁剪历史上下文。
  * 规则：
  *   1. 只接受 user / assistant 两种角色（system、tool 一律丢弃，防止被注入提权）
- *   2. 必须从 user 开始，孤立的首尾 assistant 会被去掉
+ *   2. 必须从 user 开始，开头孤立的 assistant 会被去掉
  *   3. 先按轮数切最近 N 轮，再按字数预算从最新往前累加
- *   4. 单条消息超长直接截断，避免一条就吃光预算
+ *   4. 最新一轮无条件保留；单条超长时"保头保尾"截断（续写代码要靠结尾那段）
  * 返回 { messages, rounds, chars, trimmed }
  */
-function buildContext(history, maxRounds, budget) {
+function buildContext(history, maxRounds, budget, msgCap) {
   if (!Array.isArray(history) || maxRounds <= 0 || budget <= 0) {
     return { messages: [], rounds: 0, chars: 0, trimmed: false };
   }
 
-  const perMsgCap = Math.min(2000, budget);
+  const cap = Math.max(200, Math.min(msgCap || DEFAULT_MAX_CONTEXT_MSG, budget));
   // 先按条数截断，避免用户传超大数组
   const raw = history.slice(-Math.min(history.length, maxRounds * 2 + 4));
 
+  let trimmed = false;
   let arr = raw
     .filter((m) => m && (m.role === 'user' || m.role === 'assistant'))
     .map((m) => ({ role: m.role, content: String(m.content ?? '').trim() }))
-    .filter((m) => m.content)
-    .map((m) => ({ role: m.role, content: m.content.slice(0, perMsgCap) }));
+    .filter((m) => m.content);
+
+  // 单条超长：保头保尾，中间省略。只掐头会让"接着上一段代码写"彻底失效
+  arr = arr.map((m) => {
+    if (m.content.length <= cap) return m;
+    trimmed = true;
+    const head = Math.floor(cap * 0.45);
+    const tail = cap - head;
+    return {
+      role: m.role,
+      content:
+        m.content.slice(0, head) +
+        `\n\n……（此处省略 ${m.content.length - cap} 字）……\n\n` +
+        m.content.slice(-tail),
+    };
+  });
 
   // 丢开头连续的 assistant（没有对应提问的回答没有意义）
-  while (arr.length && arr[0].role !== 'user') arr.shift();
-
-  const countBeforeTrim = arr.length;
-  let trimmed = false;
+  while (arr.length && arr[0].role !== 'user') {
+    arr.shift();
+    trimmed = true;
+  }
 
   // 轮数上限
   const maxMsgs = maxRounds * 2;
@@ -273,18 +446,19 @@ function buildContext(history, maxRounds, budget) {
     trimmed = true;
   }
 
-  // 字数预算：从最新往回累加，保证"最近的对话"一定在
+  // 字数预算：从最新往回累加；最新一轮（最多 2 条）无论超没超都留着
   let chars = 0;
   const kept = [];
   for (let i = arr.length - 1; i >= 0; i--) {
     const len = arr[i].content.length;
-    if (chars + len > budget) break;
+    if (kept.length >= 2 && chars + len > budget) {
+      trimmed = true;
+      break;
+    }
     chars += len;
     kept.unshift(arr[i]);
   }
   while (kept.length && kept[0].role !== 'user') kept.shift();
-
-  if (kept.length < arr.length || countBeforeTrim > arr.length) trimmed = true;
 
   return {
     messages: kept,
@@ -333,10 +507,18 @@ async function chat(request, env) {
   /* 3. 组装上游请求 —— 上下文可选，服务端负责裁剪 */
   const maxRounds = toInt(env.MAX_CONTEXT_ROUNDS, DEFAULT_MAX_ROUNDS, 0, 20);
   const budget = toInt(env.MAX_CONTEXT_CHARS, DEFAULT_MAX_CONTEXT_CHARS, 0, 32000);
+  const msgCap = toInt(env.MAX_CONTEXT_MSG_CHARS, DEFAULT_MAX_CONTEXT_MSG, 200, 8000);
   // 前端可以"少带"，但不能超过服务端上限
   const askedRounds = toInt(body?.context_rounds, maxRounds, 0, maxRounds);
 
-  const ctx = buildContext(body?.history, askedRounds, budget);
+  const ctx = buildContext(body?.history, askedRounds, budget, msgCap);
+
+  // 推理模型的思考也占 max_tokens，单独给更大预算，否则长代码题必被截断
+  const reasoning = isReasoningModel(model);
+  const baseOut = toInt(env.MAX_OUTPUT_TOKENS, DEFAULT_MAX_OUTPUT, 128, 16384);
+  const maxOut = reasoning
+    ? toInt(env.MAX_OUTPUT_TOKENS_REASONING, Math.max(baseOut, DEFAULT_MAX_OUTPUT_REASONING), 128, 16384)
+    : baseOut;
 
   const payload = {
     model,
@@ -347,13 +529,13 @@ async function chat(request, env) {
     ],
     stream: true,
     temperature: 0.7,
-    max_tokens: Number(env.MAX_OUTPUT_TOKENS) || DEFAULT_MAX_OUTPUT,
+    max_tokens: maxOut,
   };
 
   // 推理模型（gpt-oss）默认把思考档位调低：
   // 否则小 max_tokens 会被思维链吃光，正文为空（界面表现为"空气泡"）
   const effort = String(env.REASONING_EFFORT ?? 'low').trim();
-  if (effort && /gpt-oss/i.test(model)) payload.reasoning_effort = effort;
+  if (effort && reasoning) payload.reasoning_effort = effort;
 
   // 回给前端的上下文信息（让界面能显示"已带 N 轮"）
   const meta = {
@@ -364,6 +546,7 @@ async function chat(request, env) {
       trimmed: ctx.trimmed,
       limit_rounds: askedRounds,
     },
+    limits: { max_output: maxOut, reasoning },
   };
 
   let upstream = await callUpstream(cfg, payload);
@@ -503,6 +686,7 @@ function pipeSSE(upstreamBody, meta) {
         }
 
         let notice;
+        const maxOut = meta?.limits?.max_output;
         if (!contentChars && reasoningChars) {
           // 推理模型最常见的问题：思考把 max_tokens 吃光，正文一个字都没剩
           notice = `模型把输出额度全用在思考上了（思考 ${reasoningChars} 字），没产出正式回答。已为你展开思考过程；建议调大 MAX_OUTPUT_TOKENS 或换用 Llama 3.3 70B。`;
@@ -515,7 +699,7 @@ function pipeSSE(upstreamBody, meta) {
             },
           });
         } else if (finishReason === 'length') {
-          notice = '回复达到长度上限被截断：可在 wrangler.toml 调大 MAX_OUTPUT_TOKENS，或让我分段输出。';
+          notice = `回复达到输出上限${maxOut ? `（${maxOut} tokens）` : ''}被截断：点「继续生成」接着写，或在 wrangler.toml 调大 MAX_OUTPUT_TOKENS。`;
         }
 
         send({
