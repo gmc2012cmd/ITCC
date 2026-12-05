@@ -67,6 +67,9 @@ function renderMarkdown(src, streaming = false) {
     return `\n\u0000B${blocks.length - 1}\u0000\n`;
   });
 
+  // 注意：必须在代码块替换之后切分，占位符才能被正文循环识别
+  const lines = s.split(/\r?\n/);
+
   const out = [];
   let list = null;
   let para = [];
@@ -84,7 +87,8 @@ function renderMarkdown(src, streaming = false) {
     }
   };
 
-  for (const raw of s.split(/\r?\n/)) {
+  for (let li = 0; li < lines.length; li++) {
+    const raw = lines[li];
     const line = raw.trim();
 
     const ph = line.match(/^\u0000B(\d+)\u0000$/);
@@ -96,6 +100,36 @@ function renderMarkdown(src, streaming = false) {
     if (!line) {
       closeList();
       continue;
+    }
+
+    // 表格：| a | b | 紧跟一行 | --- | --- |
+    if (line.includes('|') && li + 1 < lines.length) {
+      const sep = lines[li + 1].trim();
+      if (/^\|?\s*:?-{2,}:?\s*(\|\s*:?-{2,}:?\s*)*\|?$/.test(sep)) {
+        closeList();
+        const cells = (row) =>
+          row
+            .replace(/^\s*\|/, '')
+            .replace(/\|\s*$/, '')
+            .split('|')
+            .map((c) => c.trim());
+        const head = cells(line);
+        li += 1; // 跳过分隔行
+        const body = [];
+        while (li + 1 < lines.length && lines[li + 1].trim().includes('|')) {
+          li += 1;
+          body.push(cells(lines[li].trim()));
+        }
+        const th = head.map((c) => `<th>${inlineMd(c)}</th>`).join('');
+        const trs = body
+          .map(
+            (r) =>
+              `<tr>${head.map((_, ci) => `<td>${inlineMd(r[ci] || '')}</td>`).join('')}</tr>`,
+          )
+          .join('');
+        out.push(`<table><thead><tr>${th}</tr></thead><tbody>${trs}</tbody></table>`);
+        continue;
+      }
     }
 
     const h = line.match(/^(#{1,5})\s+(.*)$/);
@@ -147,12 +181,12 @@ function renderMarkdown(src, streaming = false) {
 
 function toast(message, tone = 'error') {
   const tones = {
-    error: 'border-rose-200 bg-rose-50 text-rose-800',
-    ok: 'border-emerald-200 bg-emerald-50 text-emerald-800',
-    info: 'border-slate-200 bg-white text-ink',
+    error: 'bg-rose-50 text-rose-800 ring-1 ring-rose-200/70',
+    ok: 'bg-emerald-50 text-emerald-800 ring-1 ring-emerald-200/70',
+    info: 'bg-surface text-ink shadow-composer',
   };
   const el = document.createElement('div');
-  el.className = `pointer-events-auto max-w-md rounded-xl border px-4 py-2.5 text-[12.5px] shadow-card transition-all duration-300 ${tones[tone] || tones.info}`;
+  el.className = `pointer-events-auto max-w-md rounded-xl px-4 py-2.5 text-[12.5px] shadow-pop transition-all duration-300 ${tones[tone] || tones.info}`;
   el.style.opacity = '0';
   el.style.transform = 'translateY(-6px)';
   el.textContent = message;
@@ -184,17 +218,13 @@ function setBusy(busy) {
   state.streaming = busy;
   const btn = $('btnSend');
   btn.innerHTML = busy ? ICON_STOP : ICON_SEND;
-  btn.classList.toggle('bg-slate-700', busy);
-  btn.classList.toggle('hover:bg-slate-800', busy);
-  btn.classList.toggle('bg-brand-600', !busy);
-  btn.classList.toggle('hover:bg-brand-700', !busy);
   $('dot').classList.toggle('hidden', !busy);
 }
 
 /* ============================ 消息渲染 ============================ */
 
 function modelInfo(id) {
-  return state.models.find((m) => m.id === id) || { label: id, desc: '', tag: '' };
+  return state.models.find((m) => m.id === id) || { label: shortModel(id), desc: '', badge: '' };
 }
 
 function clearEmpty() {
@@ -209,32 +239,31 @@ function restoreEmpty() {
 function renderUserMessage(text) {
   clearEmpty();
   const wrap = document.createElement('div');
-  wrap.className = 'mb-5 flex justify-end';
-  wrap.innerHTML = `<div class="max-w-[85%] whitespace-pre-wrap break-words rounded-2xl rounded-br-md bg-brand-600 px-4 py-2.5 text-[14px] leading-relaxed text-white shadow-sm">${escapeHtml(text)}</div>`;
+  wrap.className = 'mb-6 flex justify-end';
+  wrap.innerHTML = `<div class="max-w-[85%] whitespace-pre-wrap break-words rounded-3xl rounded-br-lg bg-surface-mute px-4 py-2.5 text-[15.5px] leading-[1.65] text-ink">${escapeHtml(text)}</div>`;
   $('chatList').appendChild(wrap);
   scrollToBottom(true);
   return wrap;
 }
 
 /**
- * 助手消息：返回一个带打字机缓冲的控制对象
+ * 助手消息：返回一个带打字机缓冲的控制对象。
+ * ChatGPT 式排版：无气泡、无头像，正文直接铺开。
  */
 function createAssistantMessage(model) {
   clearEmpty();
   const wrap = document.createElement('div');
-  wrap.className = 'mb-6 flex gap-3';
+  wrap.className = 'mb-7';
   wrap.innerHTML = `
-    <div class="mt-0.5 grid h-7 w-7 shrink-0 place-items-center rounded-lg bg-gradient-to-br from-brand-500 to-brand-700 text-white shadow-sm">
-      <svg class="h-4 w-4" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M12 3l1.7 4.3L18 9l-4.3 1.7L12 15l-1.7-4.3L6 9l4.3-1.7L12 3Z"/></svg>
-    </div>
     <div class="min-w-0 flex-1">
-      <div class="md text-[14.5px] leading-[1.75] text-ink"></div>
-      <div class="meta mt-1.5 flex flex-wrap items-center gap-2 text-[11px] text-ink-mute"></div>
+      <div class="md text-ink"></div>
+      <div class="meta mt-2 flex flex-wrap items-center gap-2 text-[11px] text-ink-mute"></div>
     </div>`;
   const body = wrap.querySelector('.md');
   const meta = wrap.querySelector('.meta');
   const col = wrap.querySelector('.flex-1');
-  meta.innerHTML = `<span class="rounded bg-slate-100 px-1.5 py-0.5 font-medium text-ink-soft">${escapeHtml(modelInfo(model).label)}</span>`;
+  const mi = modelInfo(model);
+  meta.innerHTML = `<span class="rounded-md bg-surface-soft px-1.5 py-0.5 font-medium text-ink-mute">${escapeHtml(mi.label)}</span>`;
   $('chatList').appendChild(wrap);
   scrollToBottom(true);
 
@@ -250,7 +279,7 @@ function createAssistantMessage(model) {
     if (think) return think;
     const details = document.createElement('details');
     details.open = true;
-    details.className = 'mb-2.5 rounded-xl border border-slate-200 bg-slate-50/80 px-3 py-2';
+    details.className = 'mb-3 rounded-xl bg-surface-soft px-3.5 py-2.5';
     const summary = document.createElement('summary');
     summary.className = 'cursor-pointer select-none text-[11.5px] font-medium text-ink-mute';
     summary.textContent = '思考中…';
@@ -345,7 +374,7 @@ function createAssistantMessage(model) {
 
       const copy = document.createElement('button');
       copy.className =
-        'msg-act rounded-md px-1.5 py-0.5 text-[11px] text-ink-mute transition hover:bg-slate-100 hover:text-ink';
+        'msg-act rounded-md px-1.5 py-0.5 text-[11px] text-ink-mute transition hover:bg-surface-mute hover:text-ink';
       copy.textContent = '复制';
       copy.onclick = () => {
         navigator.clipboard?.writeText(content).then(
@@ -362,7 +391,7 @@ function createAssistantMessage(model) {
       if (opts.truncated) {
         const more = document.createElement('button');
         more.className =
-          'msg-act rounded-md border border-brand-200 bg-brand-50 px-2 py-0.5 text-[11px] font-medium text-brand-700 transition hover:bg-brand-100';
+          'msg-act rounded-md bg-surface-mute px-2 py-0.5 text-[11px] font-medium text-ink transition hover:bg-line';
         more.textContent = '继续生成';
         more.onclick = () => continueGeneration(api);
         meta.appendChild(more);
@@ -382,14 +411,14 @@ function createAssistantMessage(model) {
       body.classList.remove('caret');
       wrap.querySelector('.flex-1').insertAdjacentHTML(
         'beforeend',
-        `<div class="mt-2 rounded-xl border border-rose-200 bg-rose-50/80 p-3">
-          <div class="flex items-start gap-2">
+        `<div class="mt-3 rounded-2xl bg-rose-50 p-3.5 ring-1 ring-rose-100">
+          <div class="flex items-start gap-2.5">
             <svg class="mt-0.5 h-4 w-4 shrink-0 text-rose-500" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round"><circle cx="12" cy="12" r="9"/><path d="M12 8v4M12 16h.01"/></svg>
             <div class="min-w-0 flex-1">
-              <div class="text-[12.5px] font-medium text-rose-900">${escapeHtml(msg)}</div>
-              <div class="mt-1 text-[11px] text-rose-700/80">错误码：${escapeHtml(code)}</div>
-              ${e.detail ? `<details class="mt-1.5"><summary class="cursor-pointer text-[11px] text-rose-700/90 select-none">查看上游详情</summary><div class="mt-1 break-all rounded-md bg-white/70 p-2 font-mono text-[10.5px] leading-relaxed text-rose-900/80">${escapeHtml(String(e.detail).slice(0, 600))}</div></details>` : ''}
-              ${needSetup ? `<button class="mt-2 rounded-lg bg-rose-600 px-2.5 py-1 text-[11.5px] font-medium text-white hover:bg-rose-700" data-open-settings>去设置</button>` : ''}
+              <div class="text-[12.5px] font-medium leading-relaxed text-rose-900">${escapeHtml(msg)}</div>
+              <div class="mt-1 text-[11px] text-rose-600/80">错误码：${escapeHtml(code)}</div>
+              ${e.detail ? `<details class="mt-1.5"><summary class="cursor-pointer select-none text-[11px] text-rose-700/90">查看上游详情</summary><div class="mt-1 break-all rounded-lg bg-white/70 p-2 font-mono text-[10.5px] leading-relaxed text-rose-900/80">${escapeHtml(String(e.detail).slice(0, 600))}</div></details>` : ''}
+              ${needSetup ? `<button class="mt-2 rounded-lg bg-rose-600 px-2.5 py-1 text-[11.5px] font-medium text-white transition hover:bg-rose-700" data-open-settings>去设置</button>` : ''}
             </div>
           </div>
         </div>`,
@@ -423,8 +452,8 @@ function renderContextMenu() {
   menu.innerHTML = CTX_OPTIONS.map((o) => {
     const active = state.contextRounds === o.v;
     return `<button type="button" data-ctx="${o.v}"
-      class="flex w-full items-start gap-2 rounded-lg px-2.5 py-2 text-left transition hover:bg-slate-50">
-      <span class="mt-0.5 grid h-4 w-4 shrink-0 place-items-center rounded-full border ${active ? 'border-brand-600 bg-brand-600' : 'border-slate-300'}">
+      class="flex w-full items-start gap-2 rounded-xl px-2.5 py-2 text-left transition hover:bg-surface-mute">
+      <span class="mt-0.5 grid h-4 w-4 shrink-0 place-items-center rounded-full border ${active ? 'border-ink bg-ink' : 'border-line'}">
         ${active ? '<svg class="h-2.5 w-2.5 text-white" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="4" stroke-linecap="round" stroke-linejoin="round"><path d="m5 13 4 4L19 7"/></svg>' : ''}
       </span>
       <span class="min-w-0">
@@ -454,9 +483,8 @@ function updateContextUI() {
   const on = state.contextRounds > 0;
   $('ctxLabel').textContent = ctxLabelText();
   // 用内联样式，避免 Tailwind 类名覆盖顺序不确定
-  $('ctxBtn').style.color = on ? '#4338ca' : '';
-  $('ctxBtn').style.borderColor = on ? '#c7d2fe' : '';
-  $('ctxBtn').style.background = on ? '#eef2ff' : '';
+  $('ctxBtn').style.color = on ? '#0d0d0d' : '';
+  $('ctxBtn').style.background = on ? '#f0f0f0' : '';
   $('ctxHint').textContent = on
     ? `每次请求附带最近 ${state.contextRounds} 轮对话`
     : '关闭后每次请求互不影响';
@@ -580,7 +608,7 @@ function renderQuotaPanel(v = usageView()) {
       if (matches) {
         // Token 能看到这个账号，但仍 not authorized → 确实是缺 Analytics 权限
         diagBlock = `
-          <div class="mt-2 rounded-lg border border-amber-200 bg-amber-50 px-2.5 py-2 leading-relaxed text-amber-800">
+          <div class="mt-2 rounded-lg bg-amber-50 ring-1 ring-amber-200/70 px-2.5 py-2 leading-relaxed text-amber-800">
             Token 确实属于这个账号（Account ID 无误），但仍被拒绝 —— 说明是 <span class="font-semibold">缺少 Analytics 读取权限</span>。
             去重新生成 Token，在「账户」权限里勾上 <span class="font-mono">Account Analytics: Read</span>。
           </div>`;
@@ -589,14 +617,14 @@ function renderQuotaPanel(v = usageView()) {
         if (listErr && /not authorized|permission|authz|denied/i.test(listErr)) {
           // 列表接口也回"没权限"→ 明确是 Token 权限不足，不是账号填错
           diagBlock = `
-            <div class="mt-2 rounded-lg border border-amber-200 bg-amber-50 px-2.5 py-2 leading-relaxed text-amber-800">
+            <div class="mt-2 rounded-lg bg-amber-50 ring-1 ring-amber-200/70 px-2.5 py-2 leading-relaxed text-amber-800">
               连账号列表接口都被拒（缺 <span class="font-mono">Account Read</span> 权限），所以无法比对账号归属。
               但能正常对话说明 Token 对 AI 是有效的。<span class="font-semibold">请在 Token 权限里补勾「账户」的 <span class="font-mono">Account Analytics: Read</span>（以及 <span class="font-mono">Account Read</span>）后重试。</span>
             </div>`;
         } else {
           // 列表接口没报错却返回空 → 这个 Token 下确实没有任何账号，多半账号不匹配/Token 建错账号
           diagBlock = `
-            <div class="mt-2 rounded-lg border border-rose-200 bg-rose-50 px-2.5 py-2 leading-relaxed text-rose-800">
+            <div class="mt-2 rounded-lg bg-rose-50 ring-1 ring-rose-200/70 px-2.5 py-2 leading-relaxed text-rose-800">
               这个 Token 看不到任何账号，但你填的 Account ID 是 <span class="font-mono">${escapeHtml(String(requested))}</span>。
               <span class="font-semibold">请确认 Account ID 是否填错，或这个 Token 是否建在了另一个 Cloudflare 账号下。</span>
             </div>`;
@@ -605,7 +633,7 @@ function renderQuotaPanel(v = usageView()) {
         // 能看到其他账号，但都不含所填 ID → 明确是账号不匹配
         const names = visible.map((a) => `${a.name} (…${String(a.id).slice(-6)})`).join('、');
         diagBlock = `
-          <div class="mt-2 rounded-lg border border-rose-200 bg-rose-50 px-2.5 py-2 leading-relaxed text-rose-800">
+          <div class="mt-2 rounded-lg bg-rose-50 ring-1 ring-rose-200/70 px-2.5 py-2 leading-relaxed text-rose-800">
             这个 Token 能看到账号：${escapeHtml(names)}。<br>但你填的 Account ID 是 <span class="font-mono">${escapeHtml(String(requested))}</span>，两者对不上。
             <span class="font-semibold">请把 Account ID 改成上面列出的某个，或换成对应账号的 Token。</span>
           </div>`;
@@ -613,18 +641,18 @@ function renderQuotaPanel(v = usageView()) {
     }
 
     panel.innerHTML = `
-      <div class="rounded-xl border border-slate-200 bg-white p-3.5 text-[11.5px] shadow-pop">
+      <div class="rounded-2xl bg-surface p-3.5 text-[11.5px]">
         ${head('<span class="text-[10.5px] text-ink-mute">云端</span>')}
-        <div class="mt-2 rounded-lg border border-amber-200 bg-amber-50 px-2.5 py-2 leading-relaxed text-amber-800">${escapeHtml(e.message || '查不到用量')}</div>
+        <div class="mt-2 rounded-lg bg-amber-50 ring-1 ring-amber-200/70 px-2.5 py-2 leading-relaxed text-amber-800">${escapeHtml(e.message || '查不到用量')}</div>
         ${diagBlock}
         <p class="mt-2 text-[10.5px] leading-relaxed text-ink-mute">
           额度来自 Cloudflare GraphQL Analytics 的账号级真实用量。查不到通常是 Token 少了
           <span class="font-mono">Account Analytics: Read</span> 权限，或 Account ID 填错。
         </p>
-        ${e.detail ? `<details class="mt-1.5"><summary class="cursor-pointer select-none text-[10.5px] text-ink-mute">查看详情</summary><div class="mt-1 break-all rounded-md bg-slate-50 p-2 font-mono text-[10px] leading-relaxed text-ink-mute">${escapeHtml(String(e.detail).slice(0, 300))}</div></details>` : ''}
-        <div class="mt-2.5 flex items-center justify-between border-t border-slate-100 pt-2">
-          <button data-open-settings class="rounded-md px-1.5 py-0.5 text-[11px] text-brand-700 transition hover:bg-brand-50">去设置</button>
-          <button data-refresh-usage class="rounded-md px-1.5 py-0.5 text-[11px] text-brand-700 transition hover:bg-brand-50">刷新</button>
+        ${e.detail ? `<details class="mt-1.5"><summary class="cursor-pointer select-none text-[10.5px] text-ink-mute">查看详情</summary><div class="mt-1 break-all rounded-lg bg-surface-soft p-2 font-mono text-[10px] leading-relaxed text-ink-mute">${escapeHtml(String(e.detail).slice(0, 300))}</div></details>` : ''}
+        <div class="mt-2.5 flex items-center justify-between border-t border-line pt-2">
+          <button data-open-settings class="rounded-md px-1.5 py-0.5 text-[11px] text-ink transition hover:bg-surface-mute">去设置</button>
+          <button data-refresh-usage class="rounded-md px-1.5 py-0.5 text-[11px] text-ink transition hover:bg-surface-mute">刷新</button>
         </div>
       </div>`;
     return;
@@ -640,24 +668,24 @@ function renderQuotaPanel(v = usageView()) {
     .join('');
 
   panel.innerHTML = `
-    <div class="rounded-xl border border-slate-200 bg-white p-3.5 text-[11.5px] shadow-pop">
+    <div class="rounded-2xl bg-surface p-3.5 text-[11.5px]">
       ${head(`<span class="text-[10.5px] text-ink-mute">${escapeHtml(v.day || '')} · UTC</span>`)}
       <div class="mt-2 flex items-baseline gap-1">
         <span class="text-[19px] font-semibold leading-none tabular-nums" style="color:${color}">${left}%</span>
         <span class="text-ink-mute">剩余</span>
         <span class="ml-auto tabular-nums text-ink-soft">${fmtNum(v.used)} / ${fmtNum(v.limit)}</span>
       </div>
-      <div class="mt-2 h-1.5 overflow-hidden rounded-full bg-slate-100">
+      <div class="mt-2 h-1.5 overflow-hidden rounded-full bg-line">
         <div class="h-full rounded-full transition-all" style="width:${v.percent_used > 0 && v.percent_used < 2 ? 2 : Math.min(100, v.percent_used)}%;background:${color}"></div>
       </div>
       <div class="mt-2.5 space-y-1 text-[10.5px] leading-relaxed text-ink-mute">
         <div>${fmtNum(v.calls)} 次调用 · ${escapeHtml(v.reset_hint)}</div>
         <div>${escapeHtml(v.delay_hint)}</div>
       </div>
-      ${models ? `<div class="mt-2 border-t border-slate-100 pt-2 text-[10.5px] text-ink-mute"><div class="mb-1 font-medium text-ink-soft">消耗最多的模型</div><div class="space-y-1">${models}</div></div>` : ''}
-      <p class="mt-2 border-t border-slate-100 pt-2 text-[10px] leading-relaxed text-ink-mute">以上为账号级真实用量，非估算。Paid 计划超额会继续计费，百分比停在 0。</p>
+      ${models ? `<div class="mt-2 border-t border-line pt-2 text-[10.5px] text-ink-mute"><div class="mb-1 font-medium text-ink-soft">消耗最多的模型</div><div class="space-y-1">${models}</div></div>` : ''}
+      <p class="mt-2 border-t border-line pt-2 text-[10px] leading-relaxed text-ink-mute">以上为账号级真实用量，非估算。Paid 计划超额会继续计费，百分比停在 0。</p>
       <div class="mt-2 flex items-center justify-between">
-        <button data-refresh-usage class="rounded-md px-1.5 py-0.5 text-[11px] text-brand-700 transition hover:bg-brand-50">刷新</button>
+        <button data-refresh-usage class="rounded-md px-1.5 py-0.5 text-[11px] text-ink transition hover:bg-surface-mute">刷新</button>
         <span class="text-[10px] text-ink-mute">${escapeHtml(v.fetched_at ? '更新于 ' + new Date(v.fetched_at).toLocaleTimeString('zh-CN') : '')}</span>
       </div>
     </div>`;
@@ -836,7 +864,7 @@ function setContextBadge(bubble, ctx) {
     ? `本次实际携带 ${ctx.rounds} 轮 / 要求 ${asked} 轮，历史共 ${ctx.chars} 字`
     : '本次未携带任何历史';
   bubble.setMeta(
-    `<span class="msg-ctx rounded bg-slate-100 px-1.5 py-0.5 text-ink-soft" title="${escapeHtml(title)}">${escapeHtml(badge)}</span>`,
+    `<span class="msg-ctx rounded-md bg-surface-soft px-1.5 py-0.5 text-ink-mute" title="${escapeHtml(title)}">${escapeHtml(badge)}</span>`,
     'msg-ctx',
   );
 }
@@ -856,7 +884,7 @@ function renderNotes(bubble, out) {
   let inner = '';
   if (parts.length) inner += `<span class="text-ink-mute">· ${escapeHtml(parts.join(' / '))}</span>`;
   if (out.notice) {
-    inner += `<span class="rounded bg-amber-50 px-1.5 py-0.5 text-amber-700">${escapeHtml(out.notice)}</span>`;
+    inner += `<span class="rounded-md bg-amber-50 px-1.5 py-0.5 text-amber-700">${escapeHtml(out.notice)}</span>`;
   }
   if (inner) {
     bubble.setMeta(
@@ -1113,9 +1141,9 @@ function applyConfig(data) {
   }
 
   updateEndpointPreview();
-  $('tokenHint').textContent = data?.configured
-    ? '已保存过 Token。如需更换请直接填写新的；留空即保持不变。'
-    : '建议创建仅含 "Workers AI: Read"（或 Edit）权限的 Token，泄漏风险最小。';
+  $('tokenHint').innerHTML = data?.configured
+    ? '已保存过 Token。如需更换直接填新的；留空则保持不变。'
+    : '令牌需要两项权限：<span class="font-mono text-ink-soft">Workers AI</span>（对话）与 <span class="font-mono text-ink-soft">Account Analytics: Read</span>（看额度）。';
 }
 
 async function saveConfig(e) {
@@ -1186,10 +1214,10 @@ function showSaveMsg(text, ok) {
   msg.classList.remove('hidden');
   msg.className = 'mb-2.5 rounded-lg px-3 py-2 text-[12px] ' +
     (ok === 'warn'
-      ? 'border border-amber-200 bg-amber-50 text-amber-800'
+      ? 'bg-amber-50 ring-1 ring-amber-200/70 text-amber-800'
       : ok
-        ? 'border border-emerald-200 bg-emerald-50 text-emerald-800'
-        : 'border border-rose-200 bg-rose-50 text-rose-800');
+        ? 'bg-emerald-50 ring-1 ring-emerald-200/70 text-emerald-800'
+        : 'bg-rose-50 ring-1 ring-rose-200/70 text-rose-800');
   msg.textContent = text;
 }
 
@@ -1200,14 +1228,14 @@ async function runTokenDiag() {
   btn.disabled = true;
   btn.textContent = '检测中…';
   box.classList.remove('hidden');
-  box.innerHTML = `<div class="flex items-center gap-2 text-[11.5px] text-ink-mute"><span class="h-3.5 w-3.5 animate-spin rounded-full border-2 border-slate-300 border-t-brand-600"></span>正在探测三项权限…</div>`;
+  box.innerHTML = `<div class="flex items-center gap-2 text-[11.5px] text-ink-mute"><span class="h-3.5 w-3.5 animate-spin rounded-full border-2 border-line border-t-ink"></span>正在探测三项权限…</div>`;
 
   try {
     const res = await fetch('/api/usage/diag');
     const data = await res.json().catch(() => null);
 
     if (!data?.ok) {
-      box.innerHTML = `<div class="rounded-lg border border-rose-200 bg-rose-50 px-2.5 py-2 text-[11.5px] text-rose-800">${escapeHtml(data?.error?.message || '检测失败，请先保存配置')}</div>`;
+      box.innerHTML = `<div class="rounded-lg bg-rose-50 ring-1 ring-rose-200/70 px-2.5 py-2 text-[11.5px] text-rose-800">${escapeHtml(data?.error?.message || '检测失败，请先保存配置')}</div>`;
       return;
     }
 
@@ -1217,8 +1245,8 @@ async function runTokenDiag() {
         const ok = c.ok;
         const icon = ok ? '✓' : '✗';
         const color = ok
-          ? 'border-emerald-200 bg-emerald-50 text-emerald-800'
-          : 'border-rose-200 bg-rose-50 text-rose-800';
+          ? 'bg-emerald-50 ring-1 ring-emerald-200/70 text-emerald-800'
+          : 'bg-rose-50 ring-1 ring-rose-200/70 text-rose-800';
         const detail = c.detail
           ? `<div class="mt-0.5 break-all text-[10.5px] leading-relaxed ${ok ? 'text-emerald-700/80' : 'text-rose-700/90'}">${escapeHtml(String(c.detail))}</div>`
           : '';
@@ -1229,7 +1257,7 @@ async function runTokenDiag() {
             .map((a) => `${escapeHtml(a.name)} · <span class="font-mono">…${escapeHtml(String(a.id).slice(-6))}</span>`)
             .join('<br>')}</div>`;
         }
-        return `<div class="rounded-lg border px-2.5 py-2 text-[11.5px] ${color}">
+        return `<div class="rounded-lg px-2.5 py-2 text-[11.5px] ${color}">
           <div class="flex items-center gap-1.5 font-medium">
             <span class="grid h-4 w-4 shrink-0 place-items-center rounded-full ${ok ? 'bg-emerald-500' : 'bg-rose-500'} text-[10px] font-bold text-white">${icon}</span>
             ${escapeHtml(c.label)}
@@ -1240,12 +1268,12 @@ async function runTokenDiag() {
       .join('');
 
     const head = data.all_pass
-      ? `<div class="rounded-lg border border-emerald-200 bg-emerald-50 px-2.5 py-2 text-[11.5px] font-medium text-emerald-800">全部通过，额度应可正常查询。</div>`
-      : `<div class="rounded-lg border border-amber-200 bg-amber-50 px-2.5 py-2 text-[11.5px] leading-relaxed text-amber-800">有未通过的项：对照下表去 Cloudflare 控制台重新生成 Token，把缺的权限勾上即可。</div>`;
+      ? `<div class="rounded-lg bg-emerald-50 ring-1 ring-emerald-200/70 px-2.5 py-2 text-[11.5px] font-medium text-emerald-800">全部通过，额度应可正常查询。</div>`
+      : `<div class="rounded-lg bg-amber-50 ring-1 ring-amber-200/70 px-2.5 py-2 text-[11.5px] leading-relaxed text-amber-800">有未通过的项：对照下表去 Cloudflare 控制台重新生成 Token，把缺的权限勾上即可。</div>`;
 
     box.innerHTML = head + rows;
   } catch (e) {
-    box.innerHTML = `<div class="rounded-lg border border-rose-200 bg-rose-50 px-2.5 py-2 text-[11.5px] text-rose-800">网络异常：${escapeHtml(String(e?.message || e))}</div>`;
+    box.innerHTML = `<div class="rounded-lg bg-rose-50 ring-1 ring-rose-200/70 px-2.5 py-2 text-[11.5px] text-rose-800">网络异常：${escapeHtml(String(e?.message || e))}</div>`;
   } finally {
     btn.disabled = false;
     btn.textContent = '重新检测';
@@ -1255,17 +1283,17 @@ async function runTokenDiag() {
 /* ============================ 初始化 ============================ */
 
 const SUGGESTIONS = [
-  { t: '用三句话解释什么是 SSE 流式响应', i: '⚡' },
-  { t: '帮我写一个 Cloudflare Worker 的 CORS 中间件', i: '🧩' },
-  { t: 'D1 和 KV 该怎么选？给个对比表', i: '🗂️' },
-  { t: '把这段需求拆成开发任务清单：做一个待办小程序', i: '📋' },
+  { t: '用三句话解释 SSE 流式响应', i: '⚡' },
+  { t: '写一个 Worker 的 CORS 中间件', i: '🧩' },
+  { t: 'D1 和 KV 怎么选？列个对比', i: '🗂️' },
+  { t: '把需求拆成开发任务清单', i: '📋' },
 ];
 
 function renderSuggestions() {
   const box = $('suggestions');
   box.innerHTML = SUGGESTIONS.map(
-    (s) => `<button class="group flex items-center gap-2.5 rounded-xl border border-slate-200 bg-white px-3.5 py-3 text-left text-[12.5px] text-ink-soft shadow-sm transition hover:border-brand-100 hover:bg-brand-50/40 hover:text-ink" data-q="${escapeHtml(s.t)}">
-      <span class="text-[15px]">${s.i}</span><span class="flex-1">${escapeHtml(s.t)}</span>
+    (s) => `<button class="sug-card group flex items-center gap-2.5 rounded-2xl bg-surface-soft px-3.5 py-3 text-left text-[13px] leading-snug text-ink-soft ring-1 ring-transparent hover:bg-surface-mute hover:text-ink" data-q="${escapeHtml(s.t)}">
+      <span class="text-[15px] opacity-80">${s.i}</span><span class="flex-1">${escapeHtml(s.t)}</span>
     </button>`,
   ).join('');
   box.querySelectorAll('[data-q]').forEach((b) =>
@@ -1282,17 +1310,101 @@ function renderSuggestions() {
   );
 }
 
+const MODEL_GROUP_ORDER = ['通用对话', '推理模型', '代码', '视觉', '其他模型'];
+
 function renderModelSelect() {
   const sel = $('modelSelect');
-  sel.innerHTML = state.models
-    .map((m) => `<option value="${escapeHtml(m.id)}">${escapeHtml(m.label)} · ${escapeHtml(m.desc || '')}</option>`)
+  const groups = new Map();
+  for (const m of state.models) {
+    const g = m.group || '其他模型';
+    if (!groups.has(g)) groups.set(g, []);
+    groups.get(g).push(m);
+  }
+
+  const keys = [...groups.keys()].sort((a, b) => {
+    const ia = MODEL_GROUP_ORDER.indexOf(a);
+    const ib = MODEL_GROUP_ORDER.indexOf(b);
+    return (ia === -1 ? 99 : ia) - (ib === -1 ? 99 : ib);
+  });
+
+  sel.innerHTML = keys
+    .map((k) => {
+      const opts = groups
+        .get(k)
+        .map(
+          (m) =>
+            `<option value="${escapeHtml(m.id)}">${escapeHtml(m.label)}${m.badge ? ` · ${escapeHtml(m.badge)}` : ''}</option>`,
+        )
+        .join('');
+      return `<optgroup label="${escapeHtml(k)}">${opts}</optgroup>`;
+    })
     .join('');
+
   sel.value = state.model;
-  sel.addEventListener('change', () => {
+
+  // 用 onchange 赋值而不是 addEventListener，重复调用（同步模型后）不会叠加监听
+  sel.onchange = () => {
     state.model = sel.value;
     localStorage.setItem(LS.model, state.model);
     toast(`已切换到 ${modelInfo(state.model).label}`, 'info');
-  });
+  };
+}
+
+/** 拉取模型清单（内置 + 已同步的远端目录），保持当前选中项不丢 */
+async function loadModels() {
+  const res = await fetch('/api/models');
+  const data = await res.json();
+  state.models = Array.isArray(data?.models) ? data.models : [];
+  state.neuronLimit = Number(data?.neuron_daily_limit) || 10000;
+
+  const saved = localStorage.getItem(LS.model);
+  const fallback = data?.default || state.models[0]?.id || '@cf/meta/llama-3.1-8b-instruct';
+  const exists = (id) => id && state.models.some((m) => m.id === id);
+  state.model = exists(saved) ? saved : exists(state.model) ? state.model : fallback;
+
+  renderModelSelect();
+  return data;
+}
+
+/** 从 Cloudflare 账号同步全部可用模型 */
+async function syncModelsFromCloud() {
+  const btn = $('btnSyncModels');
+  const box = $('syncResult');
+
+  if (!state.configured) {
+    toast('请先完成配置再同步模型', 'info');
+    return;
+  }
+
+  btn.disabled = true;
+  btn.textContent = '同步中…';
+  box.classList.remove('hidden');
+  box.innerHTML = `<div class="flex items-center gap-2 text-ink-mute"><span class="h-3.5 w-3.5 animate-spin rounded-full border-2 border-line border-t-ink"></span>正在从 Cloudflare 拉取模型目录…</div>`;
+
+  try {
+    const admin = sessionStorage.getItem(LS.admin) || '';
+    const headers = {};
+    if (admin) headers['x-admin-token'] = admin;
+
+    const res = await fetch('/api/models/sync', { method: 'POST', headers });
+    const data = await res.json().catch(() => null);
+
+    if (!res.ok || !data?.ok) {
+      box.innerHTML = `<div class="rounded-lg bg-rose-50 px-2.5 py-2 text-rose-800">${escapeHtml(data?.error?.message || '同步失败，请稍后重试')}${
+        data?.error?.detail ? `<div class="mt-1 break-all font-mono text-[10px] text-rose-600/80">${escapeHtml(String(data.error.detail))}</div>` : ''
+      }</div>`;
+      return;
+    }
+
+    await loadModels();
+    box.innerHTML = `<div class="rounded-lg bg-emerald-50 px-2.5 py-2 text-emerald-800">已同步 <span class="font-semibold">${data.count}</span> 个可用模型，顶部下拉已更新。</div>`;
+    toast(`已同步 ${data.count} 个模型`, 'ok');
+  } catch (e) {
+    box.innerHTML = `<div class="rounded-lg bg-rose-50 px-2.5 py-2 text-rose-800">网络异常：${escapeHtml(String(e?.message || e))}</div>`;
+  } finally {
+    btn.disabled = false;
+    btn.textContent = '同步全部';
+  }
 }
 
 async function bootstrap() {
@@ -1307,14 +1419,7 @@ async function bootstrap() {
 
   // 模型列表
   try {
-    const res = await fetch('/api/models');
-    const data = await res.json();
-    state.models = Array.isArray(data?.models) ? data.models : [];
-    state.neuronLimit = Number(data?.neuron_daily_limit) || 10000;
-    const saved = localStorage.getItem(LS.model);
-    const fallback = data?.default || state.models[0]?.id || '@cf/meta/llama-3.1-8b-instruct';
-    state.model = state.models.some((m) => m.id === saved) ? saved : fallback;
-    renderModelSelect();
+    await loadModels();
   } catch {
     state.models = [];
     state.model = '@cf/meta/llama-3.1-8b-instruct';
@@ -1358,6 +1463,7 @@ async function bootstrap() {
   });
 
   $('btnDiag').addEventListener('click', runTokenDiag);
+  $('btnSyncModels').addEventListener('click', syncModelsFromCloud);
 
   $('btnEye').addEventListener('click', () => {
     const inp = $('apiToken');

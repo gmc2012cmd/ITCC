@@ -12,35 +12,154 @@
 
 /* ------------------------------ 常量 ------------------------------ */
 
+/**
+ * Cloudflare Workers AI 免费额度内可用的对话模型清单。
+ * 按用途分组，前端下拉用 optgroup 呈现。
+ * rate 为官方 Neurons 单价（每百万 token），仅用于展示成本，不影响功能。
+ * 只有确认存在的模型才写进来；不确定的交给「同步全部」从账号实时拉取。
+ */
 const MODELS = [
+  /* —— 通用对话 —— */
+  {
+    id: '@cf/meta/llama-3.2-1b-instruct',
+    label: 'Llama 3.2 1B',
+    vendor: 'Meta',
+    desc: '极速，最省 Neurons',
+    group: '通用对话',
+    rate: { in: 2730, out: 20170 },
+  },
+  {
+    id: '@cf/meta/llama-3.2-3b-instruct',
+    label: 'Llama 3.2 3B',
+    vendor: 'Meta',
+    desc: '轻快，日常问答',
+    group: '通用对话',
+    rate: { in: 5130, out: 34070 },
+  },
   {
     id: '@cf/meta/llama-3.1-8b-instruct',
     label: 'Llama 3.1 8B',
     vendor: 'Meta',
-    desc: '极速省额度',
+    desc: '均衡，默认推荐',
     badge: '默认',
-    // 官方 Neurons 单价（每百万 token），用于前端本地估算额度
+    group: '通用对话',
     rate: { in: 25608, out: 75147 },
-  },
-  {
-    id: '@cf/openai/gpt-oss-20b',
-    label: 'GPT-OSS 20B',
-    vendor: 'OpenAI',
-    desc: '中等推理能力',
-    badge: '推荐',
-    rate: { in: 18182, out: 27273 },
   },
   {
     id: '@cf/meta/llama-3.3-70b-instruct-fp8-fast',
     label: 'Llama 3.3 70B',
     vendor: 'Meta',
-    desc: '适合复杂任务',
+    desc: '强推理，适合复杂任务',
     badge: '强力',
+    group: '通用对话',
     rate: { in: 26668, out: 204805 },
+  },
+  {
+    id: '@cf/google/gemma-3-12b-it',
+    label: 'Gemma 3 12B',
+    vendor: 'Google',
+    desc: '多语言表现好',
+    group: '通用对话',
+    rate: { in: 24500, out: 73000 },
+  },
+  {
+    id: '@cf/mistralai/mistral-small-3.1-24b-instruct',
+    label: 'Mistral Small 3.1',
+    vendor: 'Mistral',
+    desc: '指令跟随精准',
+    group: '通用对话',
+    rate: { in: 36800, out: 110000 },
+  },
+  {
+    id: '@cf/ibm-granite/granite-3.1-8b-instruct',
+    label: 'Granite 3.1 8B',
+    vendor: 'IBM',
+    desc: '企业级稳健输出',
+    group: '通用对话',
+    rate: { in: 22000, out: 64000 },
+  },
+
+  /* —— 推理模型 —— */
+  {
+    id: '@cf/openai/gpt-oss-20b',
+    label: 'GPT-OSS 20B',
+    vendor: 'OpenAI',
+    desc: '中量级推理，推荐',
+    badge: '推荐',
+    group: '推理模型',
+    reasoning: true,
+    rate: { in: 18182, out: 27273 },
+  },
+  {
+    id: '@cf/openai/gpt-oss-120b',
+    label: 'GPT-OSS 120B',
+    vendor: 'OpenAI',
+    desc: '旗舰级推理，最聪明',
+    badge: '最强',
+    group: '推理模型',
+    reasoning: true,
+    rate: { in: 31386, out: 50106 },
+  },
+  {
+    id: '@cf/qwen/qwq-32b',
+    label: 'QwQ 32B',
+    vendor: 'Qwen',
+    desc: '深度思考，数学逻辑强',
+    group: '推理模型',
+    reasoning: true,
+    rate: { in: 45000, out: 135000 },
+  },
+  {
+    id: '@cf/deepseek-ai/deepseek-r1-distill-qwen-32b',
+    label: 'DeepSeek R1 32B',
+    vendor: 'DeepSeek',
+    desc: '长链推理，可展示思考',
+    group: '推理模型',
+    reasoning: true,
+    rate: { in: 45000, out: 135000 },
+  },
+
+  /* —— 代码 —— */
+  {
+    id: '@cf/qwen/qwen2.5-coder-32b-instruct',
+    label: 'Qwen2.5 Coder 32B',
+    vendor: 'Qwen',
+    desc: '专业编码，代码补全',
+    badge: '代码',
+    group: '代码',
+    rate: { in: 45000, out: 135000 },
+  },
+  {
+    id: '@cf/defog/sqlcoder-7b-2',
+    label: 'SQLCoder 7B',
+    vendor: 'Defog',
+    desc: '自然语言转 SQL',
+    group: '代码',
+    rate: { in: 22000, out: 64000 },
+  },
+
+  /* —— 视觉 —— */
+  {
+    id: '@cf/meta/llama-3.2-11b-vision-instruct',
+    label: 'Llama 3.2 11B Vision',
+    vendor: 'Meta',
+    desc: '看图问答，图像理解',
+    badge: '视觉',
+    group: '视觉',
+    rate: { in: 32680, out: 92000 },
+  },
+  {
+    id: '@cf/meta/llama-4-scout-17b-16e-instruct',
+    label: 'Llama 4 Scout',
+    vendor: 'Meta',
+    desc: '原生多模态，长上下文',
+    group: '视觉',
+    rate: { in: 24500, out: 73000 },
   },
 ];
 
-const DEFAULT_MODEL = MODELS[0].id;
+const DEFAULT_MODEL = '@cf/meta/llama-3.1-8b-instruct';
+const MODEL_IDS = new Set(MODELS.map((m) => m.id));
 
 // 系统提示恒为第一条；上下文轮数由 context_rounds 控制（0 = 无记忆）
 const SYSTEM_PROMPT =
@@ -62,7 +181,9 @@ const GRAPHQL_URL = 'https://api.cloudflare.com/client/v4/graphql';
 
 /** 推理模型判定：这些模型的思考过程会计入输出上限 */
 function isReasoningModel(model) {
-  return /gpt-oss|o3|o4-mini|deepseek-r1/i.test(String(model || ''));
+  const known = MODELS.find((m) => m.id === model);
+  if (known) return Boolean(known.reasoning);
+  return /gpt-oss|qwq|deepseek-r1|o3|o4-mini|reason/i.test(String(model || ''));
 }
 
 /* ------------------------------ 入口 ------------------------------ */
@@ -84,6 +205,9 @@ export default {
     try {
       if (url.pathname === '/api/models' && request.method === 'GET') {
         return getModels(request, env);
+      }
+      if (url.pathname === '/api/models/sync' && request.method === 'POST') {
+        return syncModels(request, env);
       }
       if (url.pathname === '/api/usage' && request.method === 'GET') {
         return getUsage(request, env);
@@ -162,15 +286,197 @@ function maskToken(token) {
 
 /* ---------------------------- 路由实现 ---------------------------- */
 
-function getModels(request, env) {
+const MODEL_CACHE_DDL = `CREATE TABLE IF NOT EXISTS ai_models_cache (
+  id          INTEGER PRIMARY KEY CHECK (id = 1),
+  payload     TEXT NOT NULL,
+  count       INTEGER NOT NULL DEFAULT 0,
+  synced_at   TEXT NOT NULL DEFAULT (datetime('now'))
+)`;
+
+/** 确保缓存表存在（老库升级上来时省得手动跑 schema.sql） */
+async function ensureModelCacheTable(env) {
+  try {
+    await env.DB.prepare(MODEL_CACHE_DDL).run();
+  } catch {}
+}
+
+/** 读取同步来的模型缓存（表可能还没建，静默失败） */
+async function readModelCache(env) {
+  try {
+    const row = await env.DB.prepare(
+      'SELECT payload, count, synced_at FROM ai_models_cache WHERE id = 1',
+    ).first();
+    if (!row?.payload) return null;
+    const list = JSON.parse(row.payload);
+    if (!Array.isArray(list) || !list.length) return null;
+    return { list, count: row.count || list.length, synced_at: row.synced_at };
+  } catch {
+    return null;
+  }
+}
+
+async function getModels(request, env) {
   const limit = toInt(env?.NEURON_DAILY_LIMIT, DEFAULT_NEURON_LIMIT, 1, 100000000);
+  const cache = await readModelCache(env);
+
+  // 内置清单 + 远端同步结果，按 id 去重（内置的 label/desc 更友好，优先保留）
+  const builtin = new Map(MODELS.map((m) => [m.id, m]));
+  const merged = [...MODELS];
+  if (cache) {
+    for (const m of cache.list) {
+      if (!m?.id || builtin.has(m.id)) continue;
+      merged.push(m);
+    }
+  }
+
   return json(request, {
     ok: true,
     default: DEFAULT_MODEL,
-    models: MODELS,
-    // 前端拿不到 Analytics 时，靠这个上限 + 本地 token 记账也能算出百分比
+    models: merged,
     neuron_daily_limit: limit,
+    synced: cache ? { count: cache.count, at: cache.synced_at } : null,
+    total: merged.length,
   });
+}
+
+/**
+ * POST /api/models/sync —— 从 Cloudflare 拉取该账号所有可用模型，筛出对话类，存进 D1。
+ *
+ * 走 /ai/models/search：返回账号真实可用的模型全集（含免费额度内的全部模型），
+ * 比硬编码清单可靠。筛掉 embedding / 语音 / 图像生成等非对话任务。
+ */
+async function syncModels(request, env) {
+  if (env.ADMIN_TOKEN) {
+    const got = request.headers.get('x-admin-token') || '';
+    if (got !== env.ADMIN_TOKEN) {
+      return fail(request, 'ADMIN_REQUIRED', '管理员口令不正确，无法同步模型目录。', 401);
+    }
+  }
+
+  const cfg = await readConfig(env);
+  if (!cfg?.api_token || !cfg?.account_id) {
+    return fail(request, 'NOT_CONFIGURED', '尚未完成配置，无法同步模型目录。', 412);
+  }
+
+  let res;
+  try {
+    // 不带 task 过滤：不同账号/版本对 task 参数支持不一致，拉全量再本地筛选更稳
+    res = await fetch(
+      `https://api.cloudflare.com/client/v4/accounts/${cfg.account_id}/ai/models/search?per_page=200`,
+      {
+        headers: { Authorization: `Bearer ${cfg.api_token}` },
+        signal: AbortSignal.timeout(12000),
+      },
+    );
+  } catch (e) {
+    return json(request, {
+      ok: false,
+      error: { code: 'SYNC_FAILED', message: '拉取模型列表超时，请稍后重试。', detail: String(e?.message || e).slice(0, 200) },
+    });
+  }
+
+  const body = await res.json().catch(() => null);
+
+  if (res.status === 401 || res.status === 403 || body?.success === false) {
+    const detail = (body?.errors || []).map((x) => x?.message || '').filter(Boolean).join('; ');
+    return json(request, {
+      ok: false,
+      error: {
+        code: 'AUTH_FAILED',
+        message: 'Token 权限不足，无法读取模型目录（需要 Workers AI 权限）。',
+        detail: detail.slice(0, 300),
+      },
+    });
+  }
+
+  // 兼容不同版本的返回结构：数组 / {models:[]}
+  const raw = Array.isArray(body?.result)
+    ? body.result
+    : Array.isArray(body?.result?.models)
+      ? body.result.models
+      : Array.isArray(body?.models)
+        ? body.models
+        : [];
+  const list = [];
+  for (const m of raw) {
+    const name = String(m?.name || m?.id || '');
+    if (!/^@cf\//.test(name)) continue;
+
+    const taskName = String(m?.task?.name || m?.task || '').toLowerCase();
+    // 只要对话/文本生成类；视觉模型也允许（能走 chat completions）
+    const isChat =
+      /text generation|text-generation|chat|conversational/.test(taskName) ||
+      /vision|multimodal/.test(taskName);
+    if (!isChat) continue;
+    // 明确排除非对话任务
+    if (/embedding|rerank|automatic speech|text-to-speech|speech-to-text|translation|image-to-text|summarization|classification/.test(taskName)) continue;
+
+    list.push({
+      id: name,
+      label: prettyModelLabel(name),
+      desc: String(m?.description || '').slice(0, 60) || '来自 Cloudflare 目录',
+      group: /vision|multimodal/.test(taskName) ? '视觉' : '通用对话',
+    });
+  }
+
+  list.sort((a, b) => a.label.localeCompare(b.label, 'en'));
+
+  if (!list.length) {
+    return json(request, {
+      ok: false,
+      error: {
+        code: 'EMPTY',
+        message: '没拉到对话类模型，可能是 Token 权限不足或该账号未开通 Workers AI。',
+        detail: JSON.stringify(body || {}).slice(0, 300),
+      },
+    });
+  }
+
+  try {
+    await ensureModelCacheTable(env);
+    await env.DB.prepare(
+      `INSERT INTO ai_models_cache (id, payload, count, synced_at)
+       VALUES (1, ?1, ?2, datetime('now'))
+       ON CONFLICT(id) DO UPDATE SET
+         payload = excluded.payload,
+         count = excluded.count,
+         synced_at = excluded.synced_at`,
+    )
+      .bind(JSON.stringify(list), list.length)
+      .run();
+  } catch (e) {
+    return json(request, {
+      ok: false,
+      error: {
+        code: 'DB_ERROR',
+        message: '模型列表已拉到，但写入缓存失败（可能数据库没建 ai_models_cache 表）。',
+        detail: String(e?.message || e).slice(0, 200),
+      },
+    });
+  }
+
+  return json(request, {
+    ok: true,
+    count: list.length,
+    models: list,
+    message: `已同步 ${list.length} 个可用模型，顶部下拉已更新。`,
+  });
+}
+
+/** @cf/openai/gpt-oss-120b → GPT-OSS 120B */
+function prettyModelLabel(id) {
+  const bare = String(id).replace(/^@cf\//, '');
+  const parts = bare.split('/');
+  let name = parts.length > 1 ? parts.slice(1).join('/') : parts[0];
+  name = name
+    .replace(/-instruct.*$/i, '')
+    .replace(/-fp8.*$/i, '')
+    .replace(/[-_]+/g, ' ')
+    .trim();
+  name = name.replace(/(\d+)b\b/gi, '$1B');
+  // 首字母大写，保留 3.1 / 120B 这类片段
+  name = name.replace(/^[a-z]/g, (c) => c.toUpperCase());
+  return name || bare;
 }
 
 async function getConfig(request, env) {
@@ -641,7 +947,9 @@ async function chat(request, env) {
   }
 
   const message = String(body?.message ?? '').trim();
-  const model = MODELS.some((m) => m.id === body?.model) ? body.model : DEFAULT_MODEL;
+  // 允许内置清单 + 同步来的远端模型（统一以 @cf/ 开头）
+  const askedModel = String(body?.model || '');
+  const model = MODEL_IDS.has(askedModel) || /^@cf\/[\w./-]+$/.test(askedModel) ? askedModel : DEFAULT_MODEL;
   const maxInput = Number(env.MAX_INPUT_CHARS) || DEFAULT_MAX_INPUT;
 
   if (!message) {

@@ -198,13 +198,16 @@ console.log('\n[1] 模型列表 / 静态资源');
 {
   const r = await call('/api/models');
   const j = await r.json();
-  check('返回 3 个模型', j.models.length === 3);
+  check('返回全部免费模型（≥12 个）', j.models.length >= 12);
   check('默认是 llama-3.1-8b', j.default === '@cf/meta/llama-3.1-8b-instruct');
   check(
-    '模型 id 与需求一致',
-    j.models.map((m) => m.id).join() ===
-      '@cf/meta/llama-3.1-8b-instruct,@cf/openai/gpt-oss-20b,@cf/meta/llama-3.3-70b-instruct-fp8-fast',
+    '包含三大基础模型',
+    ['@cf/meta/llama-3.1-8b-instruct', '@cf/openai/gpt-oss-20b', '@cf/meta/llama-3.3-70b-instruct-fp8-fast'].every(
+      (id) => j.models.some((m) => m.id === id),
+    ),
   );
+  check('模型按用途分组', ['通用对话', '推理模型', '代码', '视觉'].every((g) => j.models.some((m) => m.group === g)));
+  check('每个模型都有 label', j.models.every((m) => m.id && m.label));
   const s = await call('/some-page');
   check('非 /api 走静态资源', (await s.text()) === 'static');
 

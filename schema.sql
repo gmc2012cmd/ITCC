@@ -15,6 +15,17 @@ CREATE TABLE IF NOT EXISTS sys_config (
 );
 
 -- ------------------------------------------------------------
+-- 模型目录缓存：从 Cloudflare 账号同步来的可用模型列表（单行 JSON）
+-- 「同步全部」按钮触发刷新；未同步时后端用内置清单兜底
+-- ------------------------------------------------------------
+CREATE TABLE IF NOT EXISTS ai_models_cache (
+  id          INTEGER PRIMARY KEY CHECK (id = 1),
+  payload     TEXT NOT NULL,              -- JSON: [{id,label,desc,group,task}]
+  count       INTEGER NOT NULL DEFAULT 0,
+  synced_at   TEXT NOT NULL DEFAULT (datetime('now'))
+);
+
+-- ------------------------------------------------------------
 -- 可选：聊天落库日志（当前版本前端自行保存历史，后端不做记忆）
 -- 如果以后想做"会话统计/额度看板"，取消下面注释即可
 -- ------------------------------------------------------------

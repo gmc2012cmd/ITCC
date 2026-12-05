@@ -3,224 +3,222 @@
 <head>
   <meta charset="UTF-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1.0, viewport-fit=cover" />
-  <title>AI Chat · Cloudflare Workers AI</title>
-  <meta name="description" content="基于 Cloudflare Workers + D1 的轻量级 AI 对话" />
+  <title>AI Chat</title>
+  <meta name="description" content="基于 Cloudflare Workers AI 的极简 AI 对话" />
   <script src="https://cdn.tailwindcss.com"></script>
   <script>
     tailwind.config = {
       theme: {
         extend: {
           colors: {
-            ink: { DEFAULT: '#111827', soft: '#4b5563', mute: '#9ca3af' },
-            brand: { 50: '#eef2ff', 100: '#e0e7ff', 500: '#6366f1', 600: '#4f46e5', 700: '#4338ca' },
-            canvas: '#f6f7fb',
+            ink: { DEFAULT: '#0d0d0d', soft: '#5d5d5d', mute: '#9b9b9b' },
+            line: { DEFAULT: '#e8e8e8', soft: '#f0f0f0' },
+            surface: { DEFAULT: '#ffffff', soft: '#f9f9f9', mute: '#f4f4f4' },
+            brand: { 50: '#f7f7f7', 100: '#ededed', 500: '#3d3d3d', 600: '#0d0d0d', 700: '#000000' },
           },
           fontFamily: {
-            sans: ['-apple-system', 'BlinkMacSystemFont', '"Segoe UI"', '"PingFang SC"', '"Hiragino Sans GB"', '"Microsoft YaHei"', 'sans-serif'],
+            sans: ['ui-sans-serif', '-apple-system', 'BlinkMacSystemFont', '"Segoe UI"', '"PingFang SC"', '"Hiragino Sans GB"', '"Microsoft YaHei"', 'sans-serif'],
             mono: ['ui-monospace', 'SFMono-Regular', 'Menlo', 'Consolas', 'monospace'],
           },
           boxShadow: {
-            card: '0 1px 2px rgba(16,24,40,.04), 0 8px 24px -12px rgba(16,24,40,.12)',
-            pop: '0 24px 60px -20px rgba(16,24,40,.28)',
+            composer: '0 0 0 1px rgba(0,0,0,.06), 0 4px 16px -4px rgba(0,0,0,.08)',
+            pop: '0 12px 40px -8px rgba(0,0,0,.16), 0 0 0 1px rgba(0,0,0,.05)',
           },
         },
       },
     };
   </script>
   <style>
-    html, body { height: 100%; }
-    body { -webkit-font-smoothing: antialiased; }
+    html { height: 100%; }
+    body { min-height: 100%; -webkit-font-smoothing: antialiased; text-rendering: optimizeLegibility; }
     textarea { field-sizing: content; }
-    /* 滚动条 */
     ::-webkit-scrollbar { width: 10px; height: 10px; }
-    ::-webkit-scrollbar-thumb { background: #d8dbe3; border-radius: 99px; border: 3px solid transparent; background-clip: content-box; }
-    ::-webkit-scrollbar-thumb:hover { background: #c3c7d2; background-clip: content-box; }
-    /* 打字机光标 */
+    ::-webkit-scrollbar-thumb { background: #dcdcdc; border-radius: 99px; border: 3px solid transparent; background-clip: content-box; }
+    ::-webkit-scrollbar-thumb:hover { background: #c4c4c4; background-clip: content-box; }
+    ::-webkit-scrollbar-track { background: transparent; }
+
     .caret::after {
       content: '';
       display: inline-block;
-      width: 2px; height: 1.05em;
-      margin-left: 2px; vertical-align: -0.16em;
-      background: #4f46e5;
-      animation: blink 1s steps(2, start) infinite;
+      width: 2px; height: 1.02em;
+      margin-left: 2px; vertical-align: -0.15em;
+      background: #0d0d0d;
+      border-radius: 1px;
+      animation: blink 1.1s steps(2, start) infinite;
     }
     @keyframes blink { 0%,100% { opacity: 1 } 50% { opacity: 0 } }
-    /* Markdown 内容排版 */
-    .md p { margin: 0 0 .75em; }
+
+    .md { font-size: 15.5px; line-height: 1.75; word-break: break-word; }
+    .md > *:first-child { margin-top: 0; }
+    .md p { margin: 0 0 .9em; }
     .md p:last-child { margin-bottom: 0; }
     .md pre {
-      margin: .75em 0; padding: .85rem 1rem; overflow-x: auto;
-      background: #0f172a; color: #e2e8f0; border-radius: .75rem;
-      font-size: .8125rem; line-height: 1.6;
+      margin: 1em 0; padding: 1rem 1.1rem; overflow-x: auto;
+      background: #0d0d0d; color: #ececec; border-radius: .85rem;
+      font-size: 13px; line-height: 1.65;
     }
-    .md code { font-family: ui-monospace, Menlo, Consolas, monospace; }
+    .md code { font-family: ui-monospace, Menlo, Consolas, monospace; font-size: .9em; }
     .md :not(pre) > code {
-      background: #eef1f7; color: #3730a3;
-      padding: .1em .38em; border-radius: .35em; font-size: .875em;
+      background: #f0f0f0; color: #0d0d0d;
+      padding: .12em .4em; border-radius: .35em; font-size: .875em;
     }
-    .md ul, .md ol { margin: .5em 0 .75em; padding-left: 1.35em; }
+    .md ul, .md ol { margin: .7em 0 .9em; padding-left: 1.4em; }
     .md ul { list-style: disc; } .md ol { list-style: decimal; }
-    .md li { margin: .18em 0; }
-    .md h1,.md h2,.md h3 { font-weight: 600; margin: .9em 0 .45em; line-height: 1.35; }
-    .md h1 { font-size: 1.15em } .md h2 { font-size: 1.08em } .md h3 { font-size: 1em }
-    .md blockquote { border-left: 3px solid #e0e7ff; padding-left: .8em; color: #4b5563; margin: .6em 0; }
-    .md a { color: #4f46e5; text-decoration: underline; text-underline-offset: 2px; }
-    .md table { border-collapse: collapse; margin: .6em 0; font-size: .9em; }
-    .md th, .md td { border: 1px solid #e5e7eb; padding: .32em .6em; }
-    .md th { background: #f9fafb; font-weight: 600; }
-    [data-drawer] { transition: transform .28s cubic-bezier(.22,1,.36,1), opacity .28s ease; }
+    .md li { margin: .28em 0; }
+    .md li > p { margin: 0; }
+    .md h1,.md h2,.md h3,.md h4 { font-weight: 600; margin: 1.3em 0 .55em; line-height: 1.35; letter-spacing: -.01em; }
+    .md h1 { font-size: 1.35em; } .md h2 { font-size: 1.2em; } .md h3 { font-size: 1.08em; } .md h4 { font-size: 1em; }
+    .md blockquote { border-left: 2px solid #dcdcdc; padding-left: .9em; color: #5d5d5d; margin: .8em 0; }
+    .md a { color: #0d0d0d; text-decoration: underline; text-decoration-color: #c4c4c4; text-underline-offset: 3px; }
+    .md a:hover { text-decoration-color: #0d0d0d; }
+    .md table { border-collapse: collapse; margin: .8em 0; font-size: .92em; display: block; overflow-x: auto; }
+    .md th, .md td { border: 1px solid #e8e8e8; padding: .45em .75em; text-align: left; }
+    .md th { background: #f9f9f9; font-weight: 600; }
+    .md hr { border: none; border-top: 1px solid #e8e8e8; margin: 1.4em 0; }
+
+    [data-drawer] { transition: transform .3s cubic-bezier(.22,1,.36,1), opacity .3s ease; }
+
+    .sug-card { transition: background-color .15s ease, border-color .15s ease; }
+
+    #input { scrollbar-width: none; }
+    #input::-webkit-scrollbar { display: none; }
+
+    @media (prefers-reduced-motion: reduce) {
+      * { animation-duration: .01ms !important; transition-duration: .01ms !important; }
+    }
   </style>
 </head>
-<body class="bg-canvas text-ink font-sans antialiased">
+<body class="bg-surface text-ink font-sans antialiased">
 
   <!-- ───────────── 顶栏 ───────────── -->
-  <header class="sticky top-0 z-30 border-b border-slate-200/70 bg-canvas/85 backdrop-blur-md">
-    <div class="mx-auto flex h-16 max-w-3xl items-center gap-3 px-4">
-      <div class="flex items-center gap-2.5">
-        <div class="grid h-9 w-9 place-items-center rounded-xl bg-gradient-to-br from-brand-500 to-brand-700 text-white shadow-card">
-          <svg viewBox="0 0 24 24" class="h-5 w-5" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round">
-            <path d="M12 3l1.9 4.6L18.5 9.5 13.9 11.4 12 16l-1.9-4.6L5.5 9.5l4.6-1.9L12 3Z"/>
-            <path d="M18 15.5l.9 2.1 2.1.9-2.1.9-.9 2.1-.9-2.1-2.1-.9 2.1-.9.9-2.1Z"/>
-          </svg>
-        </div>
-        <div class="leading-tight">
-          <div class="text-[15px] font-semibold tracking-tight">AI Chat</div>
-          <div class="text-[11px] text-ink-mute">Cloudflare Workers AI</div>
-        </div>
+  <header class="sticky top-0 z-30 bg-surface/80 backdrop-blur-xl">
+    <div class="mx-auto flex h-14 max-w-3xl items-center gap-2 px-3 sm:px-4">
+      <!-- 模型选择：极简无边框，ChatGPT 式 -->
+      <div class="relative min-w-0">
+        <select id="modelSelect"
+          class="h-9 max-w-[230px] cursor-pointer appearance-none truncate rounded-lg bg-transparent pl-2 pr-7 text-[15px] font-semibold tracking-tight text-ink outline-none transition hover:bg-surface-mute focus:bg-surface-mute">
+        </select>
+        <svg class="pointer-events-none absolute right-1.5 top-1/2 h-3.5 w-3.5 -translate-y-1/2 text-ink-mute" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.5" stroke-linecap="round" stroke-linejoin="round"><path d="m6 9 6 6 6-6"/></svg>
       </div>
 
-      <div class="ml-auto flex items-center gap-2">
-        <!-- 模型选择 -->
-        <div class="relative">
-          <select id="modelSelect"
-            class="peer h-9 max-w-[190px] cursor-pointer appearance-none truncate rounded-lg border border-slate-200 bg-white pl-3 pr-8 text-[13px] font-medium text-ink shadow-sm outline-none transition hover:border-slate-300 focus:border-brand-500 focus:ring-2 focus:ring-brand-100">
-          </select>
-          <svg class="pointer-events-none absolute right-2.5 top-1/2 h-4 w-4 -translate-y-1/2 text-ink-mute" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round"><path d="m6 9 6 6 6-6"/></svg>
-        </div>
-
-        <button id="btnClear" title="新对话（清空界面历史）"
-          class="grid h-9 w-9 place-items-center rounded-lg border border-slate-200 bg-white text-ink-soft shadow-sm transition hover:border-slate-300 hover:text-ink">
-          <svg class="h-[18px] w-[18px]" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round">
-            <path d="M3 6h18M8 6V4h8v2M6 6l1 13h10l1-13"/><path d="M10 10v6M14 10v6"/>
+      <div class="ml-auto flex items-center gap-0.5">
+        <button id="btnClear" title="新对话"
+          class="flex h-9 items-center gap-1.5 rounded-lg px-2.5 text-[13px] font-medium text-ink-soft transition hover:bg-surface-mute hover:text-ink">
+          <svg class="h-[17px] w-[17px]" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round">
+            <path d="M12 5v14M5 12h14"/>
           </svg>
+          <span class="hidden sm:inline">新对话</span>
         </button>
 
         <button id="btnSettings" title="设置"
-          class="grid h-9 w-9 place-items-center rounded-lg border border-slate-200 bg-white text-ink-soft shadow-sm transition hover:border-slate-300 hover:text-ink">
-          <svg class="h-[18px] w-[18px]" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round">
+          class="grid h-9 w-9 place-items-center rounded-lg text-ink-soft transition hover:bg-surface-mute hover:text-ink">
+          <svg class="h-[18px] w-[18px]" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round">
             <circle cx="12" cy="12" r="3"/>
             <path d="M19.4 15a1.7 1.7 0 0 0 .34 1.87l.06.06a2 2 0 1 1-2.83 2.83l-.06-.06a1.7 1.7 0 0 0-1.87-.34 1.7 1.7 0 0 0-1.03 1.56V21a2 2 0 1 1-4 0v-.09A1.7 1.7 0 0 0 8.9 19.3a1.7 1.7 0 0 0-1.87.34l-.06.06a2 2 0 1 1-2.83-2.83l.06-.06A1.7 1.7 0 0 0 4.6 15a1.7 1.7 0 0 0-1.56-1.03H3a2 2 0 1 1 0-4h.09A1.7 1.7 0 0 0 4.7 8.9a1.7 1.7 0 0 0-.34-1.87l-.06-.06a2 2 0 1 1 2.83-2.83l.06.06A1.7 1.7 0 0 0 9 4.6a1.7 1.7 0 0 0 1.03-1.56V3a2 2 0 1 1 4 0v.09A1.7 1.7 0 0 0 15.1 4.7a1.7 1.7 0 0 0 1.87-.34l.06-.06a2 2 0 1 1 2.83 2.83l-.06.06A1.7 1.7 0 0 0 19.4 9v.09A1.7 1.7 0 0 0 20.96 10H21a2 2 0 1 1 0 4h-.09a1.7 1.7 0 0 0-1.51 1Z"/>
           </svg>
         </button>
       </div>
     </div>
-    <div id="dot" class="hidden h-[2px] w-full bg-brand-100"><div class="h-full w-1/3 animate-pulse bg-brand-500"></div></div>
+    <div id="dot" class="hidden h-[2px] w-full overflow-hidden bg-transparent">
+      <div class="h-full w-1/4 animate-pulse rounded-full bg-ink/30"></div>
+    </div>
   </header>
 
   <!-- 未配置提示条 -->
-  <div id="banner" class="mx-auto mt-4 hidden max-w-3xl px-4">
-    <div class="flex items-start gap-3 rounded-xl border border-amber-200 bg-amber-50 px-4 py-3 text-[13px] text-amber-900">
-      <svg class="mt-0.5 h-4 w-4 shrink-0" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round"><path d="M12 9v4M12 17h.01"/><path d="M10.3 3.9 1.8 18a2 2 0 0 0 1.7 3h17a2 2 0 0 0 1.7-3L13.7 3.9a2 2 0 0 0-3.4 0Z"/></svg>
-      <div class="flex-1">
-        <span class="font-medium">还没有配置模型服务。</span>
-        <span>填写 Cloudflare Account ID 与 API Token 后才能对话。</span>
-      </div>
-      <button id="bannerBtn" class="shrink-0 rounded-md bg-amber-900/90 px-3 py-1.5 text-[12px] font-medium text-white hover:bg-amber-900">去设置</button>
+  <div id="banner" class="mx-auto mt-3 hidden max-w-3xl px-3 sm:px-4">
+    <div class="flex items-center gap-3 rounded-xl bg-amber-50 px-3.5 py-2.5 text-[13px] text-amber-900 ring-1 ring-amber-200/70">
+      <svg class="h-4 w-4 shrink-0" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M12 9v4M12 17h.01"/><path d="M10.3 3.9 1.8 18a2 2 0 0 0 1.7 3h17a2 2 0 0 0 1.7-3L13.7 3.9a2 2 0 0 0-3.4 0Z"/></svg>
+      <div class="min-w-0 flex-1">还没配置模型服务，填写 Account ID 与 API Token 后即可对话。</div>
+      <button id="bannerBtn" class="shrink-0 rounded-lg bg-amber-900 px-2.5 py-1 text-[12px] font-medium text-white transition hover:bg-amber-950">去设置</button>
     </div>
   </div>
 
   <!-- ───────────── 消息区 ───────────── -->
-  <main id="scroller" class="mx-auto w-full max-w-3xl px-4 pb-40 pt-6">
-    <div id="emptyState" class="pt-10 text-center">
-      <div class="mx-auto mb-5 grid h-14 w-14 place-items-center rounded-2xl bg-white shadow-card ring-1 ring-slate-100">
-        <svg class="h-7 w-7 text-brand-600" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round">
-          <path d="M21 11.5a8.4 8.4 0 0 1-9 8.4 9.4 9.4 0 0 1-3.8-.8L3 21l1.9-4.6A8.4 8.4 0 0 1 12 3.1a8.4 8.4 0 0 1 9 8.4Z"/>
-        </svg>
-      </div>
-      <h1 class="text-xl font-semibold tracking-tight">今天想聊点什么？</h1>
-      <p class="mx-auto mt-2 max-w-md text-[13.5px] leading-relaxed text-ink-soft">
-        默认带回最近几轮对话，随时可切成「无记忆」—— 关掉更快，也更省额度。
+  <main id="scroller" class="mx-auto w-full max-w-3xl px-3 pb-44 pt-4 sm:px-4">
+    <div id="emptyState" class="flex min-h-[52vh] flex-col items-center justify-center pt-4 text-center">
+      <h1 class="text-[26px] font-normal tracking-[-0.02em] text-ink sm:text-[30px]">有什么可以帮你的？</h1>
+      <p class="mt-2.5 max-w-md text-[13.5px] leading-relaxed text-ink-mute">
+        任选一个模型开始。对话默认带回最近几轮上下文，可随时切成无记忆。
       </p>
-      <div id="suggestions" class="mx-auto mt-7 grid max-w-xl gap-2.5 sm:grid-cols-2"></div>
+      <div id="suggestions" class="mt-7 grid w-full max-w-lg gap-2 sm:grid-cols-2"></div>
     </div>
     <div id="chatList"></div>
   </main>
 
   <!-- ───────────── 输入区 ───────────── -->
-  <div class="pointer-events-none fixed inset-x-0 bottom-0 z-20 bg-gradient-to-t from-canvas via-canvas to-transparent pb-3 pt-10">
-    <div class="pointer-events-auto mx-auto max-w-3xl px-4">
-      <form id="composer" class="rounded-2xl border border-slate-200 bg-white p-2 shadow-pop transition focus-within:border-brand-500/60 focus-within:ring-4 focus-within:ring-brand-100/60">
-        <div class="flex items-end gap-2">
-          <textarea id="input" rows="1" placeholder="输入你的问题，Enter 发送，Shift + Enter 换行"
-            class="max-h-[40vh] min-h-[44px] w-full resize-none bg-transparent px-2.5 py-2.5 text-[14.5px] leading-relaxed text-ink outline-none placeholder:text-ink-mute"></textarea>
-          <button id="btnSend" type="submit"
-            class="mb-0.5 grid h-10 w-10 shrink-0 place-items-center rounded-xl bg-brand-600 text-white shadow-sm transition hover:bg-brand-700 disabled:cursor-not-allowed disabled:bg-slate-300">
-            <svg class="h-[18px] w-[18px]" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M12 19V5M5 12l7-7 7 7"/></svg>
-          </button>
-        </div>
+  <div class="pointer-events-none fixed inset-x-0 bottom-0 z-20 bg-gradient-to-t from-surface via-surface to-transparent pb-3 pt-8">
+    <div class="pointer-events-auto mx-auto max-w-3xl px-3 sm:px-4">
+      <form id="composer"
+        class="flex items-end gap-2 rounded-[26px] bg-surface px-2.5 py-2 shadow-composer transition focus-within:shadow-composer">
+        <textarea id="input" rows="1" placeholder="给 AI 发送消息"
+          class="max-h-[38vh] min-h-[26px] w-full resize-none bg-transparent px-2 py-1.5 text-[15.5px] leading-[1.6] text-ink outline-none placeholder:text-ink-mute"></textarea>
+        <button id="btnSend" type="submit"
+          class="mb-0.5 grid h-9 w-9 shrink-0 place-items-center rounded-full bg-ink text-white transition hover:bg-ink/80 disabled:cursor-not-allowed disabled:bg-line disabled:text-ink-mute">
+          <svg class="h-[17px] w-[17px]" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round"><path d="M12 19V5M5 12l7-7 7 7"/></svg>
+        </button>
       </form>
-      <div class="mt-2 flex items-center gap-2 px-1 text-[11px] text-ink-mute">
-        <!-- 剩余额度（云端真实数据）：始终显示在输入框旁，滚动到哪都看得见 -->
+
+      <div class="mt-1.5 flex items-center gap-1 px-1 text-[11px] text-ink-mute">
+        <!-- 剩余额度 -->
         <div class="relative">
           <button id="quotaBtn" type="button" aria-expanded="false" aria-controls="quotaPanel"
-            class="flex items-center gap-1.5 rounded-full border border-slate-200 bg-white px-2.5 py-1 text-[11px] font-medium text-ink-soft shadow-sm transition hover:border-brand-200 hover:text-ink">
-            <svg class="h-3.5 w-3.5 shrink-0 -rotate-90" viewBox="0 0 36 36" aria-hidden="true">
-              <circle cx="18" cy="18" r="15" fill="none" stroke="#e2e8f0" stroke-width="6"></circle>
-              <circle id="quotaRing" cx="18" cy="18" r="15" fill="none" stroke="#cbd5e1" stroke-width="6"
+            class="flex items-center gap-1.5 rounded-md px-1.5 py-1 text-[11px] font-medium text-ink-mute transition hover:bg-surface-mute hover:text-ink-soft">
+            <svg class="h-3 w-3 shrink-0 -rotate-90" viewBox="0 0 36 36" aria-hidden="true">
+              <circle cx="18" cy="18" r="15" fill="none" stroke="#e8e8e8" stroke-width="7"></circle>
+              <circle id="quotaRing" cx="18" cy="18" r="15" fill="none" stroke="#c4c4c4" stroke-width="7"
                 stroke-linecap="round" stroke-dasharray="94.25" stroke-dashoffset="94.25"></circle>
             </svg>
             <span id="quotaText" class="tabular-nums">额度 --</span>
-            <svg id="quotaChev" class="h-3 w-3 shrink-0 opacity-50 transition-transform" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.5" stroke-linecap="round"><path d="m6 9 6 6 6-6"/></svg>
           </button>
           <div id="quotaPanel"
-            class="absolute bottom-full left-0 z-30 mb-2 hidden w-[300px] overflow-hidden rounded-xl border border-slate-200 bg-white p-1.5 shadow-pop"></div>
+            class="absolute bottom-full left-0 z-30 mb-2 hidden w-[304px] overflow-hidden rounded-2xl bg-surface p-1.5 shadow-pop"></div>
         </div>
-        <!-- 上下文轮数选择 -->
+
+        <!-- 上下文轮数 -->
         <div class="relative">
           <button id="ctxBtn" type="button"
-            class="flex items-center gap-1.5 rounded-full border border-slate-200 bg-white px-2.5 py-1 text-[11px] font-medium text-ink-soft shadow-sm transition hover:border-brand-200 hover:text-ink">
-            <svg class="h-3.5 w-3.5 text-brand-600" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
-              <path d="M12 5a3 3 0 1 0-3-3M5 12a3 3 0 1 0-3-3M12 19a3 3 0 1 0-3 3M19 12a3 3 0 1 0 3 3"/>
+            class="flex items-center gap-1.5 rounded-md px-1.5 py-1 text-[11px] font-medium text-ink-mute transition hover:bg-surface-mute hover:text-ink-soft">
+            <svg class="h-3 w-3" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
+              <path d="M21 11.5a8.4 8.4 0 0 1-9 8.4 9.4 9.4 0 0 1-3.8-.8L3 21l1.9-4.6A8.4 8.4 0 0 1 12 3.1a8.4 8.4 0 0 1 9 8.4Z"/>
             </svg>
             <span id="ctxLabel">上下文 4 轮</span>
-            <svg class="h-3 w-3 opacity-60" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.5" stroke-linecap="round"><path d="m6 15 6-6 6 6"/></svg>
           </button>
           <div id="ctxMenu"
-            class="absolute bottom-full left-0 z-30 mb-2 hidden w-60 overflow-hidden rounded-xl border border-slate-200 bg-white p-1 shadow-pop"></div>
+            class="absolute bottom-full left-0 z-30 mb-2 hidden w-60 overflow-hidden rounded-2xl bg-surface p-1 shadow-pop"></div>
         </div>
-        <span id="statusText">就绪</span>
-        <span id="ctxHint" class="ml-auto hidden sm:inline">关闭后每次请求互不影响</span>
+
+        <span id="statusText" class="tabular-nums"></span>
+        <span id="ctxHint" class="ml-auto hidden truncate sm:inline"></span>
       </div>
     </div>
   </div>
 
   <!-- ───────────── 设置抽屉 ───────────── -->
-  <div id="backdrop" class="fixed inset-0 z-40 hidden bg-slate-900/30 backdrop-blur-[2px] opacity-0" data-drawer></div>
+  <div id="backdrop" class="fixed inset-0 z-40 hidden bg-black/25 opacity-0 backdrop-blur-[1px]" data-drawer></div>
   <aside id="drawer"
-    class="fixed right-0 top-0 z-50 flex h-full w-full max-w-[440px] translate-x-full flex-col bg-white shadow-pop" data-drawer>
-    <div class="flex items-center justify-between border-b border-slate-100 px-5 py-4">
+    class="fixed right-0 top-0 z-50 flex h-full w-full max-w-[440px] translate-x-full flex-col bg-surface shadow-pop" data-drawer>
+    <div class="flex items-start justify-between border-b border-line px-5 py-4">
       <div>
-        <h2 class="text-[15px] font-semibold">模型服务设置</h2>
+        <h2 class="text-[15px] font-semibold tracking-tight">设置</h2>
         <p class="mt-0.5 text-[11.5px] text-ink-mute">配置仅保存在你自己的 D1 数据库中</p>
       </div>
-      <button id="btnCloseDrawer" class="grid h-8 w-8 place-items-center rounded-lg text-ink-soft hover:bg-slate-100">
+      <button id="btnCloseDrawer" class="grid h-8 w-8 place-items-center rounded-lg text-ink-soft transition hover:bg-surface-mute">
         <svg class="h-5 w-5" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round"><path d="M18 6 6 18M6 6l12 12"/></svg>
       </button>
     </div>
 
     <form id="configForm" class="flex-1 space-y-5 overflow-y-auto px-5 py-5">
-      <!-- 状态卡 -->
-      <div id="cfgState" class="flex items-center gap-2.5 rounded-xl border border-slate-200 bg-slate-50/70 px-3.5 py-3 text-[12.5px]">
-        <span id="cfgDot" class="h-2 w-2 shrink-0 rounded-full bg-slate-300"></span>
+      <div id="cfgState" class="flex items-center gap-2.5 rounded-xl bg-surface-soft px-3.5 py-3 text-[12.5px]">
+        <span id="cfgDot" class="h-2 w-2 shrink-0 rounded-full bg-line"></span>
         <span id="cfgText" class="text-ink-soft">正在读取配置…</span>
       </div>
 
       <div>
         <label for="accountId" class="mb-1.5 block text-[12.5px] font-medium text-ink">Cloudflare Account ID</label>
         <input id="accountId" name="account_id" autocomplete="off" spellcheck="false"
-          placeholder="32 位十六进制，如 1a2b3c4d5e6f7a8b9c0d1e2f3a4b5c6d"
-          class="w-full rounded-xl border border-slate-200 bg-white px-3.5 py-2.5 font-mono text-[13px] outline-none transition placeholder:font-sans placeholder:text-[12.5px] placeholder:text-ink-mute focus:border-brand-500 focus:ring-2 focus:ring-brand-100" />
-        <p class="mt-1.5 text-[11.5px] text-ink-mute">控制台 → 右侧栏 "Account ID"，或地址栏 /accounts/ 后那串。</p>
+          placeholder="32 位十六进制"
+          class="w-full rounded-xl bg-surface-soft px-3.5 py-2.5 font-mono text-[13px] text-ink outline-none ring-1 ring-line transition placeholder:font-sans placeholder:text-[12.5px] placeholder:text-ink-mute focus:bg-surface focus:ring-2 focus:ring-ink/20" />
+        <p class="mt-1.5 text-[11.5px] text-ink-mute">控制台 → 右侧栏「Account ID」，或地址栏 /accounts/ 后那串。</p>
       </div>
 
       <div>
@@ -228,26 +226,38 @@
         <div class="relative">
           <input id="apiToken" name="api_token" type="password" autocomplete="new-password" spellcheck="false"
             placeholder="cfut_..."
-            class="w-full rounded-xl border border-slate-200 bg-white px-3.5 py-2.5 pr-10 font-mono text-[13px] outline-none transition placeholder:font-sans placeholder:text-[12.5px] placeholder:text-ink-mute focus:border-brand-500 focus:ring-2 focus:ring-brand-100" />
-          <button type="button" id="btnEye" class="absolute right-2 top-1/2 grid h-7 w-7 -translate-y-1/2 place-items-center rounded-md text-ink-mute hover:bg-slate-100">
+            class="w-full rounded-xl bg-surface-soft px-3.5 py-2.5 pr-10 font-mono text-[13px] text-ink outline-none ring-1 ring-line transition placeholder:font-sans placeholder:text-[12.5px] placeholder:text-ink-mute focus:bg-surface focus:ring-2 focus:ring-ink/20" />
+          <button type="button" id="btnEye" class="absolute right-2 top-1/2 grid h-7 w-7 -translate-y-1/2 place-items-center rounded-md text-ink-mute transition hover:bg-surface-mute">
             <svg class="h-4 w-4" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round"><path d="M2 12s3.6-7 10-7 10 7 10 7-3.6 7-10 7-10-7-10-7Z"/><circle cx="12" cy="12" r="2.6"/></svg>
           </button>
         </div>
         <p id="tokenHint" class="mt-1.5 text-[11.5px] leading-relaxed text-ink-mute">
-          聊天需要 <span class="font-mono">Workers AI</span> 权限；要看「剩余额度」还需额外勾选
-          <span class="font-mono">Account Analytics: Read</span>。建议两个一起开，泄漏风险仍很小。
+          令牌需要两项权限：<span class="font-mono text-ink-soft">Workers AI</span>（对话）与
+          <span class="font-mono text-ink-soft">Account Analytics: Read</span>（看额度）。
         </p>
       </div>
 
-      <!-- 代理地址预览 -->
       <div>
         <div class="mb-1.5 flex items-center justify-between">
-          <span class="text-[12.5px] font-medium text-ink">代理接口地址（自动拼装）</span>
-          <span class="rounded-md bg-brand-50 px-1.5 py-0.5 text-[10.5px] font-medium text-brand-700">只读</span>
+          <span class="text-[12.5px] font-medium text-ink">接口地址</span>
+          <span class="rounded-md bg-surface-mute px-1.5 py-0.5 text-[10.5px] font-medium text-ink-mute">只读</span>
         </div>
-        <div id="endpointPreview" class="min-h-[42px] break-all rounded-xl border border-dashed border-slate-200 bg-slate-50/60 px-3.5 py-2.5 font-mono text-[11.5px] leading-relaxed text-ink-soft">
+        <div id="endpointPreview" class="min-h-[42px] break-all rounded-xl bg-surface-soft px-3.5 py-2.5 font-mono text-[11.5px] leading-relaxed text-ink-soft">
           https://api.cloudflare.com/client/v4/accounts/{account_id}/ai/v1/chat/completions
         </div>
+      </div>
+
+      <!-- 模型目录 -->
+      <div>
+        <div class="mb-1.5 flex items-center justify-between">
+          <span class="text-[12.5px] font-medium text-ink">模型目录</span>
+          <button type="button" id="btnSyncModels"
+            class="rounded-lg bg-surface-mute px-2.5 py-1 text-[11.5px] font-medium text-ink transition hover:bg-line disabled:cursor-not-allowed disabled:opacity-60">
+            同步全部
+          </button>
+        </div>
+        <p class="mb-2 text-[11.5px] leading-relaxed text-ink-mute">从你的账号拉取所有可用模型（含免费额度内全部模型），同步后顶部下拉即可选择。</p>
+        <div id="syncResult" class="hidden rounded-xl bg-surface-soft p-2.5 text-[11.5px] leading-relaxed"></div>
       </div>
 
       <!-- 令牌权限自检 -->
@@ -255,34 +265,32 @@
         <div class="mb-1.5 flex items-center justify-between">
           <span class="text-[12.5px] font-medium text-ink">令牌权限自检</span>
           <button type="button" id="btnDiag"
-            class="rounded-lg bg-slate-100 px-2.5 py-1 text-[11.5px] font-medium text-ink transition hover:bg-slate-200 disabled:cursor-not-allowed disabled:opacity-60">
+            class="rounded-lg bg-surface-mute px-2.5 py-1 text-[11.5px] font-medium text-ink transition hover:bg-line disabled:cursor-not-allowed disabled:opacity-60">
             开始检测
           </button>
         </div>
-        <p class="mb-2 text-[11.5px] text-ink-mute">用当前已保存的 Token 逐个探测权限，无需翻控制台。</p>
-        <div id="diagResult" class="hidden space-y-1.5 rounded-xl border border-slate-200 bg-slate-50/60 p-2.5"></div>
+        <p class="mb-2 text-[11.5px] text-ink-mute">用当前已保存的 Token 逐项探测权限，无需翻控制台。</p>
+        <div id="diagResult" class="hidden space-y-1.5 rounded-xl bg-surface-soft p-2.5"></div>
       </div>
 
-      <!-- 高级：管理口令 -->
       <div id="advWrap" class="hidden">
-        <label for="adminToken" class="mb-1.5 block text-[12.5px] font-medium text-ink">管理口令（可选）</label>
+        <label for="adminToken" class="mb-1.5 block text-[12.5px] font-medium text-ink">管理口令</label>
         <input id="adminToken" autocomplete="off"
-          class="w-full rounded-xl border border-slate-200 bg-white px-3.5 py-2.5 text-[13px] outline-none focus:border-brand-500 focus:ring-2 focus:ring-brand-100" />
+          class="w-full rounded-xl bg-surface-soft px-3.5 py-2.5 text-[13px] outline-none ring-1 ring-line focus:bg-surface focus:ring-2 focus:ring-ink/20" />
         <p class="mt-1.5 text-[11.5px] text-ink-mute">后端设置了 ADMIN_TOKEN secret 时需要填写。</p>
       </div>
     </form>
 
-    <div class="border-t border-slate-100 px-5 py-4">
-      <div id="saveMsg" class="mb-2.5 hidden rounded-lg px-3 py-2 text-[12px]"></div>
+    <div class="border-t border-line px-5 py-4">
+      <div id="saveMsg" class="mb-2.5 hidden rounded-xl px-3 py-2 text-[12px]"></div>
       <button id="btnSave" form="configForm" type="submit"
-        class="w-full rounded-xl bg-brand-600 py-2.5 text-[13.5px] font-medium text-white shadow-sm transition hover:bg-brand-700 disabled:cursor-not-allowed disabled:opacity-60">
-        保存配置
+        class="w-full rounded-xl bg-ink py-2.5 text-[13.5px] font-medium text-white transition hover:bg-ink/85 disabled:cursor-not-allowed disabled:opacity-50">
+        保存
       </button>
       <p class="mt-2.5 text-center text-[11px] text-ink-mute">Token 只写入 D1，接口返回时一律打码</p>
     </div>
   </aside>
 
-  <!-- Toast -->
   <div id="toastWrap" class="pointer-events-none fixed inset-x-0 top-4 z-[60] flex flex-col items-center gap-2 px-4"></div>
 
   <script src="./app.js"></script>
