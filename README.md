@@ -5,7 +5,7 @@
 切成 0 就退化为「无记忆」：请求只发「系统提示 + 当前这一句」，最省 Token。
 后端另有轮数与字数硬上限，前端调大也突破不了。
 被输出上限截断时，气泡下方有「继续生成」，从断点接着写并拼回同一条回复。
-顶栏还有一枚「剩余 N%」圆环，显示今日免费 Neurons 额度还剩多少。
+聊天区最顶上（顶栏正下方）常驻一条「今日额度 剩余 N%」，点开是当日用量明细 —— 展开是把内容往下推，不会盖住消息。
 
 ```
 .
@@ -45,7 +45,7 @@ npx wrangler deploy
 ```bash
 npx wrangler d1 execute ai_chat_db --local --file=./schema.sql
 npm run dev          # http://localhost:8787
-node scripts/selftest.mjs   # 纯逻辑自测，75 项
+node scripts/selftest.mjs   # 纯逻辑自测，78 项
 ```
 
 ### 可选：给配置页加把锁
@@ -90,7 +90,7 @@ ON CONFLICT(id) DO UPDATE SET
 | 方法 | 路径 | 说明 |
 |---|---|---|
 | GET | `/api/models` | 模型列表（含默认模型） |
-| GET | `/api/usage` | 今日已用 Neurons + 剩余百分比（走 GraphQL Analytics） |
+| GET | `/api/usage` | 今日已用 Neurons + 剩余百分比（GraphQL Analytics；失败时也回 `limit`，前端据此本地估算） |
 | GET | `/api/config` | 是否已配置；`account_id` 明文返回，**Token 打码** |
 | POST | `/api/config` | 保存/更新；`api_token` 传空串表示沿用旧值 |
 | POST | `/api/chat` | 对话（可带最近 N 轮上下文），返回 `text/event-stream` |
@@ -171,7 +171,7 @@ data: {"error":{"code":"QUOTA_EXCEEDED","message":"...","detail":"..."}}
 
 ---
 
-### GET /api/usage（顶栏「剩余 N%」的数据源）
+### GET /api/usage（「今日额度」条的数据源）
 
 ```json
 {
@@ -196,6 +196,18 @@ data: {"error":{"code":"QUOTA_EXCEEDED","message":"...","detail":"..."}}
 1. **Token 要有 `Account Analytics: Read` 权限**。没有时 Cloudflare 返回的是 HTTP 200 + `errors`，Worker 会翻译成 `USAGE_UNAVAILABLE`，弹层里直接点名该权限 —— **绝不会编一个 0**。
 2. Analytics **有 5~15 分钟延迟**，刚聊完不一定立刻上涨，别以为是没扣。
 3. 这是**免费额度参考值**，不是账单：Paid 计划超过 10000 仍继续计费，`percent_left` 会停在 0（`over_quota: true`）。
+
+**查不到也不会只显示一个「--」**：失败响应同样带 `limit`，前端拿每次回复返回的真实 token 数，乘官方 Neurons 单价
+（`/api/models` 下发的 `rate.in` / `rate.out`）算出本机用量，条上标「本机估算」。
+
+| 模型 | 输入（neurons / M tokens） | 输出（neurons / M tokens） |
+|---|---|---|
+| `@cf/meta/llama-3.1-8b-instruct` | 25,608 | 75,147 |
+| `@cf/openai/gpt-oss-20b` | 18,182 | 27,273 |
+| `@cf/meta/llama-3.3-70b-instruct-fp8-fast` | 26,668 | 204,805 |
+
+这份本机账是**实时**的，但只覆盖当前浏览器；拿到服务端数据后取两者较大值，Analytics 延迟的那部分由本机补上，
+所以不会出现「刚聊完百分比一动不动」。
 
 ## 四、错误处理（前端中文提示对照）
 
@@ -272,8 +284,10 @@ export const onRequest = (ctx) => worker.fetch(ctx.request, ctx.env, ctx);
 **Q: 长题目贴进去，用户气泡占满整屏怎么办？**
 这是 `whitespace-pre-wrap` 原样显示你的输入，`max-w-[85%]` 已经限宽。只是内容太长，滚动看即可，不是渲染问题。
 
-**Q: 顶栏为什么显示「额度 --」？**
-查不到用量。九成是 Token 少了 `Account Analytics: Read` 权限——建 Token 时在 Account 那一栏勾上它（不影响 Workers AI 推理权限）。点开弹层会写明具体原因，改完 Token 在设置里保存一次就会自动重查。
+**Q: 顶部额度条写着「本机估算」，和账号实际用量对不上？**
+说明 Token 少了 `Account Analytics: Read` 权限（建 Token 时在 Account 那一栏勾上，不影响 Workers AI 推理权限）。
+这时显示的是**本机记账**：每次回复返回的 token × 官方 Neurons 单价，实时、精确到每一条回复，但只统计当前浏览器。
+勾上权限后自动优先用服务端返回的账号级数值，两者取较大值 —— Analytics 那 5~15 分钟延迟的部分仍由本机补。
 
 **Q: 剩余百分比和 Cloudflare 控制台对不上？**
 口径是 UTC 当天、且 Analytics 有 5~15 分钟延迟；控制台可能按你本地时区展示，也可能已经包含了刚发生的调用。这是参考值，不是账单余额。

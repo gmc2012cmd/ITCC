@@ -35,6 +35,7 @@ const state = {
   session: 0, // 用于丢弃"清空对话"之后才回来的旧请求结果
   contextRounds: 4,
   usage: null, // 今日额度（Neurons）：{ ok, percent_left, used, limit, ... } 或 { ok:false, error }
+  neuronLimit: 10000, // 每日免费额度，服务端 /api/models 下发
 };
 
 const ICON_SEND = `<svg class="h-[18px] w-[18px]" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M12 19V5M5 12l7-7 7 7"/></svg>`;
@@ -469,92 +470,235 @@ let usageLoading = false;
 let usageAt = 0;
 
 const fmtNum = (n) => Number(n || 0).toLocaleString('zh-CN', { maximumFractionDigits: 1 });
+const shortModel = (id) => String(id || '').replace(/^@cf\//, '');
 
-function paintRing(pct, color, label, title) {
-  const ring = $('usageRing');
-  const p = Math.max(0, Math.min(100, Number(pct) || 0));
-  ring.setAttribute('stroke-dashoffset', String(RING_C * (1 - p / 100)));
-  ring.setAttribute('stroke', color);
-  $('usageText').textContent = label;
-  if (title) $('usageBtn').title = title;
+/* Cloudflare 官方 Neurons 单价（每百万 token），取自 Workers AI Pricing 页。
+   服务端 /api/models 会下发同一份数据，这里只是兜底。 */
+const NEURON_RATES = {
+  '@cf/meta/llama-3.1-8b-instruct': { in: 25608, out: 75147 },
+  '@cf/meta/llama-3.3-70b-instruct-fp8-fast': { in: 26668, out: 204805 },
+  '@cf/openai/gpt-oss-20b': { in: 18182, out: 27273 },
+};
+const FALLBACK_RATE = { in: 30000, out: 60000 }; // 未知模型按偏高档估，宁可高估
+const LS_USAGE = 'cfchat.usage.v1';
+
+/** 免费额度按 UTC 日重置，本机记账也必须按 UTC 切日 */
+const utcDay = () => new Date().toISOString().slice(0, 10);
+
+function rateOf(model) {
+  const hit = state.models.find((m) => m?.id === model)?.rate;
+  if (hit?.in && hit?.out) return hit;
+  return NEURON_RATES[model] || FALLBACK_RATE;
+}
+
+function blankLocal() {
+  return { day: utcDay(), neurons: 0, prompt: 0, completion: 0, calls: 0, models: {} };
+}
+
+function readLocalUsage() {
+  try {
+    const o = JSON.parse(localStorage.getItem(LS_USAGE) || 'null');
+    if (o && o.day === utcDay()) return { ...blankLocal(), ...o, models: o.models || {} };
+  } catch {}
+  return blankLocal();
+}
+
+/**
+ * 记一笔本机用量：Neurons = 输入 token × 输入单价 + 输出 token × 输出单价。
+ * 这是"实时本机账"——Analytics 有 5~15 分钟延迟，而且需要额外权限，
+ * 没有它时全靠这份账把百分比撑起来。
+ */
+function recordLocalUsage(model, usage) {
+  const p = Number(usage?.prompt_tokens) || 0;
+  const c = Number(usage?.completion_tokens) || 0;
+  if (!p && !c) return null;
+  const r = rateOf(model);
+  const n = (p / 1e6) * r.in + (c / 1e6) * r.out;
+  const s = readLocalUsage();
+  s.neurons += n;
+  s.prompt += p;
+  s.completion += c;
+  s.calls += 1;
+  const m = (s.models[model] = s.models[model] || { neurons: 0, calls: 0 });
+  m.neurons += n;
+  m.calls += 1;
+  try {
+    localStorage.setItem(LS_USAGE, JSON.stringify(s));
+  } catch {}
+  return s;
+}
+
+/**
+ * 合并两个数据源，得到一个可直接渲染的视图。
+ *   - 服务端（GraphQL Analytics）：账号级权威值，但有 5~15 分钟延迟
+ *   - 本机记账：实时、精确到每次回复，但只覆盖这个浏览器
+ * 取较大值，Analytics 还没同步的那部分由本机补上，避免"刚聊完却一点没动"。
+ */
+function usageView() {
+  const u = state.usage;
+  const local = readLocalUsage();
+  const limit = Number(u?.limit || state.neuronLimit || 10000) || 10000;
+  const exact = u?.ok === true;
+  const serverUsed = exact ? Number(u.used) || 0 : 0;
+  const used = Math.max(serverUsed, local.neurons);
+
+  if (!exact && local.calls === 0) {
+    return {
+      ok: false,
+      limit,
+      local,
+      error: u?.error || { code: 'NO_DATA', message: '还没有用量数据，聊一句就有了。' },
+    };
+  }
+
+  const r1 = (x) => Math.round(x * 10) / 10;
+  const pctUsed = limit > 0 ? Math.min(999, (used / limit) * 100) : 0;
+  const models = exact && u.models?.length
+    ? u.models.map((m) => ({ model: m.model, neurons: m.neurons }))
+    : Object.entries(local.models)
+        .map(([model, v]) => ({ model, neurons: r1(v.neurons) }))
+        .sort((a, b) => b.neurons - a.neurons)
+        .slice(0, 3);
+
+  return {
+    ok: true,
+    source: exact ? 'server' : 'local',
+    // 有本机补正、或干脆没有服务端数据，就标「估算」
+    estimated: !exact || local.neurons > serverUsed + 0.5,
+    used: r1(used),
+    serverUsed: r1(serverUsed),
+    localUsed: r1(local.neurons),
+    limit,
+    remaining: Math.max(0, r1(limit - used)),
+    percent_used: r1(pctUsed),
+    percent_left: Math.max(0, r1(100 - pctUsed)),
+    calls: exact ? u.calls : local.calls,
+    day: u?.day || utcDay(),
+    reset_hint: u?.reset_hint || '每日 UTC 00:00 重置（北京时间 08:00）',
+    delay_hint: u?.delay_hint || 'Analytics 有 5~15 分钟延迟，本机会实时补上',
+    models,
+    error: u?.ok === false ? u.error : null,
+  };
+}
+
+function quotaColor(left, ok) {
+  if (!ok) return '#cbd5e1';
+  return left > 50 ? '#10b981' : left > 20 ? '#f59e0b' : '#ef4444';
 }
 
 function renderUsage() {
-  const u = state.usage;
+  const v = usageView();
 
-  if (!u || u.ok === false) {
-    paintRing(0, '#cbd5e1', '额度 --', u?.error?.message || '额度未知，点开看原因');
-  } else {
-    const left = Math.max(0, Math.min(100, u.percent_left));
-    const color = left > 50 ? '#10b981' : left > 20 ? '#f59e0b' : '#ef4444';
-    paintRing(
-      left,
-      color,
-      left <= 0 ? '额度用尽' : `剩余 ${Math.round(left)}%`,
-      `今日剩余 ${left}% · ${fmtNum(u.remaining)} / ${fmtNum(u.limit)} Neurons`,
-    );
-  }
+  // 还没配置时这条没意义，藏起来（别和"未配置"提示条重复）
+  $('quotaBar').classList.toggle('hidden', !state.configured);
 
-  if (!$('usagePop').classList.contains('hidden')) renderUsagePop();
+  const left = v.ok ? Math.max(0, Math.min(100, v.percent_left)) : 0;
+  const color = quotaColor(left, v.ok);
+
+  const ring = $('quotaRing');
+  ring.setAttribute('stroke-dashoffset', String(RING_C * (1 - left / 100)));
+  ring.setAttribute('stroke', color);
+
+  // 已经用过一点就别显示「剩余 100%」，否则看起来像完全没扣额度
+  const shown = !v.ok ? null : left >= 100 ? 100 : Math.min(99, Math.round(left));
+  $('quotaText').textContent = !v.ok ? '额度未知' : left <= 0 ? '已用尽' : `剩余 ${shown}%`;
+  $('quotaBtn').title = v.ok
+    ? `今日已用 ${fmtNum(v.used)} / ${fmtNum(v.limit)} Neurons · 剩余 ${left}%`
+    : v.error?.message || '额度未知，点开看原因';
+
+  const tag = $('quotaTag');
+  tag.textContent = v.source === 'local' ? '本机估算' : '估算';
+  tag.classList.toggle('hidden', !v.ok || !v.estimated);
+
+  const fill = $('quotaFill');
+  const pct = v.ok ? Math.min(100, v.percent_used) : 0;
+  // 用了一点点但比例极低时留 2%，否则看着像根本没扣
+  fill.style.width = `${pct > 0 && pct < 2 ? 2 : pct}%`;
+  fill.style.background = color;
+
+  if (!$('quotaPanel').classList.contains('hidden')) renderQuotaPanel(v);
 }
 
-function renderUsagePop() {
-  const pop = $('usagePop');
-  const u = state.usage;
+function openQuotaPanel() {
+  $('quotaPanel').classList.remove('hidden');
+  $('quotaBtn').setAttribute('aria-expanded', 'true');
+  $('quotaChev').classList.add('rotate-180');
+  renderQuotaPanel();
+  loadUsage(true); // 展开时拉一次最新的，服务端值优先
+}
 
-  if (!u) {
-    pop.innerHTML = `<div class="py-1 text-ink-mute">正在查询今日用量…</div>`;
+function closeQuotaPanel() {
+  const panel = $('quotaPanel');
+  if (panel.classList.contains('hidden')) return;
+  panel.classList.add('hidden');
+  $('quotaBtn').setAttribute('aria-expanded', 'false');
+  $('quotaChev').classList.remove('rotate-180');
+}
+
+function renderQuotaPanel(v = usageView()) {
+  const panel = $('quotaPanel');
+  const head = (right = '') => `
+    <div class="flex items-center justify-between">
+      <span class="text-[12px] font-medium text-ink">今日额度</span>
+      ${right}
+    </div>`;
+
+  if (!v.ok) {
+    const e = v.error || {};
+    panel.innerHTML = `
+      <div class="rounded-xl border border-slate-200 bg-white p-3.5 text-[11.5px] shadow-sm">
+        ${head('<span class="text-[10.5px] text-ink-mute">UTC</span>')}
+        <div class="mt-2 rounded-lg border border-amber-200 bg-amber-50 px-2.5 py-2 leading-relaxed text-amber-800">${escapeHtml(e.message || '查不到用量')}</div>
+        <p class="mt-2 text-[10.5px] leading-relaxed text-ink-mute">
+          账号级用量来自 Cloudflare GraphQL Analytics，Token 需要勾选
+          <span class="font-mono">Account Analytics: Read</span>。没有这个权限也能看：每次回复的 token 会按官方单价折算，聊一句这里就有数。
+        </p>
+        ${e.detail ? `<details class="mt-1.5"><summary class="cursor-pointer select-none text-[10.5px] text-ink-mute">查看详情</summary><div class="mt-1 break-all rounded-md bg-slate-50 p-2 font-mono text-[10px] leading-relaxed text-ink-mute">${escapeHtml(String(e.detail).slice(0, 300))}</div></details>` : ''}
+        <div class="mt-2.5 flex items-center justify-between border-t border-slate-100 pt-2">
+          <button data-open-settings class="rounded-md px-1.5 py-0.5 text-[11px] text-brand-700 transition hover:bg-brand-50">去设置</button>
+          <button data-refresh-usage class="rounded-md px-1.5 py-0.5 text-[11px] text-brand-700 transition hover:bg-brand-50">刷新</button>
+        </div>
+      </div>`;
     return;
   }
 
-  if (u.ok === false) {
-    const e = u.error || {};
-    pop.innerHTML = `
-      <div class="flex items-center justify-between">
-        <span class="font-medium text-ink">今日额度</span>
-        <button data-refresh-usage class="rounded-md px-1.5 py-0.5 text-[11px] text-brand-700 transition hover:bg-brand-50">刷新</button>
-      </div>
-      <div class="mt-2 rounded-lg border border-amber-200 bg-amber-50 px-2.5 py-2 leading-relaxed text-amber-800">${escapeHtml(e.message || '查不到用量')}</div>
-      <p class="mt-2 text-[10.5px] leading-relaxed text-ink-mute">
-        额度取自 Cloudflare GraphQL Analytics，Token 需要勾选 <span class="font-mono">Account Analytics: Read</span>。
-      </p>
-      ${e.detail ? `<details class="mt-1.5"><summary class="cursor-pointer select-none text-[10.5px] text-ink-mute">查看详情</summary><div class="mt-1 break-all rounded-md bg-slate-50 p-2 font-mono text-[10px] leading-relaxed text-ink-mute">${escapeHtml(String(e.detail).slice(0, 300))}</div></details>` : ''}
-      <button data-open-settings class="mt-2.5 w-full rounded-lg bg-slate-900 py-1.5 text-[11.5px] font-medium text-white transition hover:bg-slate-800">去设置</button>`;
-    pop.querySelector('[data-open-settings]')?.addEventListener('click', openSettings);
-    return;
-  }
-
-  const left = Math.max(0, Math.min(100, u.percent_left));
-  const color = left > 50 ? '#10b981' : left > 20 ? '#f59e0b' : '#ef4444';
-  const models = (u.models || [])
-    .map((m) => `<div class="flex items-center justify-between gap-2"><span class="truncate">${escapeHtml(m.model)}</span><span class="shrink-0 tabular-nums">${fmtNum(m.neurons)}</span></div>`)
+  const left = Math.max(0, Math.min(100, v.percent_left));
+  const color = quotaColor(left, true);
+  const models = v.models
+    .map(
+      (m) =>
+        `<div class="flex items-center justify-between gap-2"><span class="truncate">${escapeHtml(shortModel(m.model))}</span><span class="shrink-0 tabular-nums">${fmtNum(m.neurons)}</span></div>`,
+    )
     .join('');
 
-  pop.innerHTML = `
-    <div class="flex items-center justify-between">
-      <span class="font-medium text-ink">今日额度</span>
-      <span class="text-[10.5px] text-ink-mute">${escapeHtml(u.day || '')} · UTC</span>
-    </div>
+  const note =
+    v.source === 'local'
+      ? `本机记账：只统计这个浏览器（${fmtNum(v.localUsed)} Neurons）。给 Token 加上 <span class="font-mono">Account Analytics: Read</span> 可拿到账号级准确值。`
+      : v.estimated
+        ? `服务端已同步 ${fmtNum(v.serverUsed)}，本机另有 ${fmtNum(v.localUsed)} 待同步（Analytics 延迟 5~15 分钟）。`
+        : '免费额度参考值：Paid 计划超额会继续计费，百分比停在 0。';
 
-    <div class="mt-2 flex items-baseline gap-1">
-      <span class="text-[19px] font-semibold leading-none tabular-nums" style="color:${color}">${left}%</span>
-      <span class="text-ink-mute">剩余</span>
-      <span class="ml-auto tabular-nums text-ink-soft">${fmtNum(u.used)} / ${fmtNum(u.limit)}</span>
-    </div>
-    <div class="mt-2 h-1.5 overflow-hidden rounded-full bg-slate-100">
-      <div class="h-full rounded-full transition-all" style="width:${Math.min(100, u.percent_used)}%;background:${color}"></div>
-    </div>
-
-    <div class="mt-2.5 space-y-1 text-[10.5px] leading-relaxed text-ink-mute">
-      <div>${fmtNum(u.calls)} 次调用 · ${escapeHtml(u.reset_hint || '')}</div>
-      <div>${escapeHtml(u.delay_hint || '')}</div>
-    </div>
-
-    ${models ? `<div class="mt-2 border-t border-slate-100 pt-2 text-[10.5px] text-ink-mute"><div class="mb-1 font-medium text-ink-soft">消耗最多的模型</div><div class="space-y-1">${models}</div></div>` : ''}
-
-    <div class="mt-2.5 flex items-center justify-between border-t border-slate-100 pt-2">
-      <span class="text-[10px] text-ink-mute">${u.over_quota ? '已超出免费额度' : '免费额度参考值'}</span>
-      <button data-refresh-usage class="rounded-md px-1.5 py-0.5 text-[11px] text-brand-700 transition hover:bg-brand-50">刷新</button>
+  panel.innerHTML = `
+    <div class="rounded-xl border border-slate-200 bg-white p-3.5 text-[11.5px] shadow-sm">
+      ${head(`<span class="text-[10.5px] text-ink-mute">${escapeHtml(v.day || '')} · UTC</span>`)}
+      <div class="mt-2 flex items-baseline gap-1">
+        <span class="text-[19px] font-semibold leading-none tabular-nums" style="color:${color}">${left}%</span>
+        <span class="text-ink-mute">剩余</span>
+        <span class="ml-auto tabular-nums text-ink-soft">${fmtNum(v.used)} / ${fmtNum(v.limit)}</span>
+      </div>
+      <div class="mt-2 h-1.5 overflow-hidden rounded-full bg-slate-100">
+        <div class="h-full rounded-full transition-all" style="width:${v.percent_used > 0 && v.percent_used < 2 ? 2 : Math.min(100, v.percent_used)}%;background:${color}"></div>
+      </div>
+      <div class="mt-2.5 space-y-1 text-[10.5px] leading-relaxed text-ink-mute">
+        <div>${fmtNum(v.calls)} 次调用 · ${escapeHtml(v.reset_hint)}</div>
+        <div>${escapeHtml(v.delay_hint)}</div>
+      </div>
+      ${models ? `<div class="mt-2 border-t border-slate-100 pt-2 text-[10.5px] text-ink-mute"><div class="mb-1 font-medium text-ink-soft">消耗最多的模型</div><div class="space-y-1">${models}</div></div>` : ''}
+      <p class="mt-2 border-t border-slate-100 pt-2 text-[10px] leading-relaxed text-ink-mute">${note}</p>
+      <div class="mt-2 flex items-center justify-between">
+        <button data-open-settings class="rounded-md px-1.5 py-0.5 text-[11px] text-brand-700 transition hover:bg-brand-50">配置 Token</button>
+        <button data-refresh-usage class="rounded-md px-1.5 py-0.5 text-[11px] text-brand-700 transition hover:bg-brand-50">刷新</button>
+      </div>
     </div>`;
 }
 
@@ -803,6 +947,12 @@ async function send(rawText) {
     bubble.finish(out.aborted ? '\n\n_(已手动停止)_' : '', { truncated });
     renderNotes(bubble, out);
 
+    // 本机记账：Analytics 要等 5~15 分钟，这里让顶部额度条立刻动起来
+    if (out.usage) {
+      recordLocalUsage(state.model, out.usage);
+      renderUsage();
+    }
+
     if (session !== state.session) return; // 用户已经点了"新对话"，丢弃本次结果
 
     if (out.answer.trim()) {
@@ -868,6 +1018,12 @@ async function continueGeneration(bubble) {
     const truncated = !out.aborted && out.finishReason === 'length';
     bubble.finish(out.aborted ? '\n\n_(已手动停止)_' : '', { truncated });
     renderNotes(bubble, out);
+
+    // 本机记账：Analytics 要等 5~15 分钟，这里让顶部额度条立刻动起来
+    if (out.usage) {
+      recordLocalUsage(state.model, out.usage);
+      renderUsage();
+    }
 
     if (session !== state.session) return;
 
@@ -1140,6 +1296,7 @@ async function bootstrap() {
     const res = await fetch('/api/models');
     const data = await res.json();
     state.models = Array.isArray(data?.models) ? data.models : [];
+    state.neuronLimit = Number(data?.neuron_daily_limit) || 10000;
     const saved = localStorage.getItem(LS.model);
     const fallback = data?.default || state.models[0]?.id || '@cf/meta/llama-3.1-8b-instruct';
     state.model = state.models.some((m) => m.id === saved) ? saved : fallback;
@@ -1171,20 +1328,19 @@ async function bootstrap() {
   $('ctxMenu').addEventListener('click', (e) => e.stopPropagation());
   document.addEventListener('click', () => {
     $('ctxMenu').classList.add('hidden');
-    $('usagePop').classList.add('hidden');
+    closeQuotaPanel();
   });
 
-  // 剩余额度
-  $('usageWrap').addEventListener('click', (e) => e.stopPropagation());
-  $('usageBtn').addEventListener('click', () => {
-    const pop = $('usagePop');
-    const willOpen = pop.classList.contains('hidden');
-    pop.classList.toggle('hidden');
-    renderUsagePop();
-    if (willOpen) loadUsage(true); // 打开时拉一次最新数据（Analytics 本身有延迟）
+  // 今日额度（聊天最顶部那条）
+  $('quotaBtn').addEventListener('click', (e) => {
+    e.stopPropagation(); // 别让 document 的"点外面关闭"立刻把它又关上
+    if ($('quotaPanel').classList.contains('hidden')) openQuotaPanel();
+    else closeQuotaPanel();
   });
-  $('usagePop').addEventListener('click', (e) => {
+  $('quotaPanel').addEventListener('click', (e) => {
+    e.stopPropagation();
     if (e.target.closest('[data-refresh-usage]')) loadUsage(true);
+    if (e.target.closest('[data-open-settings]')) openSettings();
   });
 
   $('btnEye').addEventListener('click', () => {

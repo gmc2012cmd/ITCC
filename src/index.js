@@ -19,6 +19,8 @@ const MODELS = [
     vendor: 'Meta',
     desc: '极速省额度',
     badge: '默认',
+    // 官方 Neurons 单价（每百万 token），用于前端本地估算额度
+    rate: { in: 25608, out: 75147 },
   },
   {
     id: '@cf/openai/gpt-oss-20b',
@@ -26,6 +28,7 @@ const MODELS = [
     vendor: 'OpenAI',
     desc: '中等推理能力',
     badge: '推荐',
+    rate: { in: 18182, out: 27273 },
   },
   {
     id: '@cf/meta/llama-3.3-70b-instruct-fp8-fast',
@@ -33,6 +36,7 @@ const MODELS = [
     vendor: 'Meta',
     desc: '适合复杂任务',
     badge: '强力',
+    rate: { in: 26668, out: 204805 },
   },
 ];
 
@@ -155,8 +159,15 @@ function maskToken(token) {
 
 /* ---------------------------- 路由实现 ---------------------------- */
 
-function getModels(request) {
-  return json(request, { ok: true, default: DEFAULT_MODEL, models: MODELS });
+function getModels(request, env) {
+  const limit = toInt(env?.NEURON_DAILY_LIMIT, DEFAULT_NEURON_LIMIT, 1, 100000000);
+  return json(request, {
+    ok: true,
+    default: DEFAULT_MODEL,
+    models: MODELS,
+    // 前端拿不到 Analytics 时，靠这个上限 + 本地 token 记账也能算出百分比
+    neuron_daily_limit: limit,
+  });
 }
 
 async function getConfig(request, env) {
@@ -253,16 +264,21 @@ const round1 = (n) => Math.round(n * 10) / 10;
  * 绝不编一个 0 出来。
  */
 async function getUsage(request, env) {
+  // 即使查不到，也要把上限告诉前端：前端可以退回"本地 token 记账估算"
+  const limit = toInt(env.NEURON_DAILY_LIMIT, DEFAULT_NEURON_LIMIT, 1, 100000000);
+
   const cfg = await readConfig(env);
   if (!cfg?.api_token || !cfg?.account_id) {
     return json(
       request,
-      { ok: false, error: { code: 'NOT_CONFIGURED', message: '尚未完成配置，无法查询额度。' } },
+      {
+        ok: false,
+        limit,
+        error: { code: 'NOT_CONFIGURED', message: '尚未完成配置，无法查询额度。' },
+      },
       412,
     );
   }
-
-  const limit = toInt(env.NEURON_DAILY_LIMIT, DEFAULT_NEURON_LIMIT, 1, 100000000);
 
   // 统计口径是 UTC 当天（免费额度按 UTC 日重置）
   const now = new Date();
@@ -295,6 +311,7 @@ async function getUsage(request, env) {
     console.error('[usage] fetch failed', err?.message);
     return json(request, {
       ok: false,
+      limit,
       error: {
         code: 'USAGE_UNAVAILABLE',
         message: '查询额度超时或网络异常，稍后重试。',
@@ -312,6 +329,7 @@ async function getUsage(request, env) {
   if (res.status === 401 || res.status === 403) {
     return json(request, {
       ok: false,
+      limit,
       error: {
         code: 'AUTH_FAILED',
         message: 'API Token 无效或权限不足，无法查询额度。',
@@ -326,6 +344,7 @@ async function getUsage(request, env) {
     console.error('[usage] graphql errors', detail);
     return json(request, {
       ok: false,
+      limit,
       error: {
         code: 'USAGE_UNAVAILABLE',
         message: '当前 Token 没有 Analytics 读取权限，查不到额度。给 Token 加上「Account Analytics: Read」后重试。',
@@ -338,6 +357,7 @@ async function getUsage(request, env) {
   if (!Array.isArray(accounts) || !accounts.length) {
     return json(request, {
       ok: false,
+      limit,
       error: {
         code: 'BAD_ACCOUNT',
         message: '查不到这个 Account 的用量，Account ID 可能填错了。',
