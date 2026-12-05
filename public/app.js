@@ -1,0 +1,783 @@
+/**
+ * ============================================================
+ *  前端逻辑 · 原生 JS
+ *  - SSE 流式渲染 + 打字机平滑
+ *  - 历史只存 localStorage（仅用于界面展示，绝不回传给后端）
+ *  - 设置抽屉：Account ID / API Token → POST /api/config
+ * ============================================================
+ */
+
+const $ = (id) => document.getElementById(id);
+
+const LS = {
+  history: 'cfchat.history',
+  model: 'cfchat.model',
+  admin: 'cfchat.admin',
+};
+
+const state = {
+  models: [],
+  model: '',
+  configured: false,
+  history: [],
+  streaming: false,
+  controller: null,
+  session: 0, // 用于丢弃"清空对话"之后才回来的旧请求结果
+};
+
+const ICON_SEND = `<svg class="h-[18px] w-[18px]" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M12 19V5M5 12l7-7 7 7"/></svg>`;
+const ICON_STOP = `<svg class="h-[15px] w-[15px]" viewBox="0 0 24 24" fill="currentColor"><rect x="5" y="5" width="14" height="14" rx="2.5"/></svg>`;
+
+/* ============================ 工具 ============================ */
+
+function escapeHtml(s) {
+  return String(s).replace(/[&<>"']/g, (c) => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' })[c]);
+}
+
+function inlineMd(t) {
+  return t
+    .replace(/`([^`\n]+)`/g, '<code>$1</code>')
+    .replace(/\*\*([^*\n]+)\*\*/g, '<strong>$1</strong>')
+    .replace(/(^|[\s(])(https?:\/\/[^\s<)"']+)/g, '$1<a href="$2" target="_blank" rel="noopener noreferrer">$2</a>');
+}
+
+/** 极简 Markdown（够用且不会 XSS：先转义再替换） */
+function renderMarkdown(src, streaming = false) {
+  let s = String(src ?? '');
+  // 流式输出时代码块可能还没闭合，先补齐，避免闪烁
+  if (streaming && (s.match(/```/g) || []).length % 2 === 1) s += '\n```';
+
+  const blocks = [];
+  s = escapeHtml(s).replace(/```([\w+#.-]*)[ \t]*\r?\n([\s\S]*?)```/g, (_, lang, code) => {
+    blocks.push(`<pre><code>${code.replace(/\s+$/, '')}</code></pre>`);
+    return `\n\u0000B${blocks.length - 1}\u0000\n`;
+  });
+
+  const out = [];
+  let list = null;
+  let para = [];
+  const flushPara = () => {
+    if (para.length) {
+      out.push(`<p>${para.map(inlineMd).join('<br>')}</p>`);
+      para = [];
+    }
+  };
+  const closeList = () => {
+    flushPara();
+    if (list) {
+      out.push(`</${list}>`);
+      list = null;
+    }
+  };
+
+  for (const raw of s.split(/\r?\n/)) {
+    const line = raw.trim();
+
+    const ph = line.match(/^\u0000B(\d+)\u0000$/);
+    if (ph) {
+      closeList();
+      out.push(blocks[Number(ph[1])] || '');
+      continue;
+    }
+    if (!line) {
+      closeList();
+      continue;
+    }
+
+    const h = line.match(/^(#{1,5})\s+(.*)$/);
+    if (h) {
+      closeList();
+      const lvl = Math.min(h[1].length + 1, 4);
+      out.push(`<h${lvl}>${inlineMd(h[2])}</h${lvl}>`);
+      continue;
+    }
+
+    const bq = line.match(/^&gt;\s?(.*)$/);
+    if (bq) {
+      closeList();
+      out.push(`<blockquote>${inlineMd(bq[1])}</blockquote>`);
+      continue;
+    }
+
+    const ul = line.match(/^[-*+]\s+(.*)$/);
+    if (ul) {
+      flushPara();
+      if (list !== 'ul') {
+        closeList();
+        out.push('<ul>');
+        list = 'ul';
+      }
+      out.push(`<li>${inlineMd(ul[1])}</li>`);
+      continue;
+    }
+
+    const ol = line.match(/^\d+[.)]\s+(.*)$/);
+    if (ol) {
+      flushPara();
+      if (list !== 'ol') {
+        closeList();
+        out.push('<ol>');
+        list = 'ol';
+      }
+      out.push(`<li>${inlineMd(ol[1])}</li>`);
+      continue;
+    }
+
+    if (list) closeList();
+    para.push(line);
+  }
+  closeList();
+  flushPara();
+  return out.join('');
+}
+
+function toast(message, tone = 'error') {
+  const tones = {
+    error: 'border-rose-200 bg-rose-50 text-rose-800',
+    ok: 'border-emerald-200 bg-emerald-50 text-emerald-800',
+    info: 'border-slate-200 bg-white text-ink',
+  };
+  const el = document.createElement('div');
+  el.className = `pointer-events-auto max-w-md rounded-xl border px-4 py-2.5 text-[12.5px] shadow-card transition-all duration-300 ${tones[tone] || tones.info}`;
+  el.style.opacity = '0';
+  el.style.transform = 'translateY(-6px)';
+  el.textContent = message;
+  $('toastWrap').appendChild(el);
+  requestAnimationFrame(() => {
+    el.style.opacity = '1';
+    el.style.transform = 'translateY(0)';
+  });
+  setTimeout(() => {
+    el.style.opacity = '0';
+    el.style.transform = 'translateY(-6px)';
+    setTimeout(() => el.remove(), 300);
+  }, 4200);
+}
+
+function scrollToBottom(force = false) {
+  const sc = $('scroller');
+  const nearBottom = window.innerHeight + window.scrollY >= document.body.offsetHeight - 220;
+  if (force || nearBottom) {
+    window.scrollTo({ top: document.body.scrollHeight, behavior: force ? 'smooth' : 'auto' });
+  }
+}
+
+function setStatus(text) {
+  $('statusText').textContent = text;
+}
+
+function setBusy(busy) {
+  state.streaming = busy;
+  const btn = $('btnSend');
+  btn.innerHTML = busy ? ICON_STOP : ICON_SEND;
+  btn.classList.toggle('bg-slate-700', busy);
+  btn.classList.toggle('hover:bg-slate-800', busy);
+  btn.classList.toggle('bg-brand-600', !busy);
+  btn.classList.toggle('hover:bg-brand-700', !busy);
+  $('dot').classList.toggle('hidden', !busy);
+}
+
+/* ============================ 消息渲染 ============================ */
+
+function modelInfo(id) {
+  return state.models.find((m) => m.id === id) || { label: id, desc: '', tag: '' };
+}
+
+function clearEmpty() {
+  $('emptyState').classList.add('hidden');
+}
+
+function restoreEmpty() {
+  const has = state.history.length > 0;
+  $('emptyState').classList.toggle('hidden', has);
+}
+
+function renderUserMessage(text) {
+  clearEmpty();
+  const wrap = document.createElement('div');
+  wrap.className = 'mb-5 flex justify-end';
+  wrap.innerHTML = `<div class="max-w-[85%] whitespace-pre-wrap break-words rounded-2xl rounded-br-md bg-brand-600 px-4 py-2.5 text-[14px] leading-relaxed text-white shadow-sm">${escapeHtml(text)}</div>`;
+  $('chatList').appendChild(wrap);
+  scrollToBottom(true);
+  return wrap;
+}
+
+/**
+ * 助手消息：返回一个带打字机缓冲的控制对象
+ */
+function createAssistantMessage(model) {
+  clearEmpty();
+  const wrap = document.createElement('div');
+  wrap.className = 'mb-6 flex gap-3';
+  wrap.innerHTML = `
+    <div class="mt-0.5 grid h-7 w-7 shrink-0 place-items-center rounded-lg bg-gradient-to-br from-brand-500 to-brand-700 text-white shadow-sm">
+      <svg class="h-4 w-4" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M12 3l1.7 4.3L18 9l-4.3 1.7L12 15l-1.7-4.3L6 9l4.3-1.7L12 3Z"/></svg>
+    </div>
+    <div class="min-w-0 flex-1">
+      <div class="md text-[14.5px] leading-[1.75] text-ink"></div>
+      <div class="meta mt-1.5 flex flex-wrap items-center gap-2 text-[11px] text-ink-mute"></div>
+    </div>`;
+  const body = wrap.querySelector('.md');
+  const meta = wrap.querySelector('.meta');
+  meta.innerHTML = `<span class="rounded bg-slate-100 px-1.5 py-0.5 font-medium text-ink-soft">${escapeHtml(modelInfo(model).label)}</span>`;
+  $('chatList').appendChild(wrap);
+  scrollToBottom(true);
+
+  let content = '';
+  let queue = '';
+  let timer = null;
+  let finished = false;
+  let lastPaint = 0;
+
+  const paint = (streaming) => {
+    body.innerHTML = renderMarkdown(content, streaming);
+    body.classList.toggle('caret', Boolean(streaming));
+    scrollToBottom();
+  };
+
+  const tick = () => {
+    if (!queue.length) return;
+    // 自适应速率：积压越多吐得越快，保持顺滑又不拖慢
+    const step = Math.max(1, Math.ceil(queue.length / 8));
+    content += queue.slice(0, step);
+    queue = queue.slice(step);
+    const now = performance.now();
+    if (now - lastPaint > 24) {
+      lastPaint = now;
+      paint(!finished || queue.length > 0);
+    }
+  };
+
+  return {
+    el: wrap,
+    push(text) {
+      if (!text) return;
+      queue += text;
+      if (!timer) timer = setInterval(tick, 20);
+    },
+    setMeta(html) {
+      meta.insertAdjacentHTML('beforeend', html);
+    },
+    /** 结束：把剩余缓冲一次性吐完 */
+    finish(extra = '') {
+      finished = true;
+      if (extra) queue += extra;
+      if (timer) {
+        clearInterval(timer);
+        timer = null;
+      }
+      content += queue;
+      queue = '';
+      body.innerHTML = renderMarkdown(content, false);
+      body.classList.remove('caret');
+      scrollToBottom();
+      if (content.trim()) {
+        const btn = document.createElement('button');
+        btn.className = 'rounded-md px-1.5 py-0.5 text-[11px] text-ink-mute transition hover:bg-slate-100 hover:text-ink';
+        btn.textContent = '复制';
+        btn.onclick = () => {
+          navigator.clipboard?.writeText(content).then(
+            () => {
+              btn.textContent = '已复制';
+              setTimeout(() => (btn.textContent = '复制'), 1600);
+            },
+            () => toast('复制失败，请手动选择文本', 'error'),
+          );
+        };
+        meta.appendChild(btn);
+      }
+      return content;
+    },
+    fail(error) {
+      finished = true;
+      if (timer) {
+        clearInterval(timer);
+        timer = null;
+      }
+      const e = error || {};
+      const code = e.code || 'UNKNOWN';
+      const msg = e.message || '请求失败，请稍后重试。';
+      const needSetup = ['NOT_CONFIGURED', 'AUTH_FAILED', 'BAD_ACCOUNT', 'ADMIN_REQUIRED'].includes(code);
+      body.classList.remove('caret');
+      wrap.querySelector('.flex-1').insertAdjacentHTML(
+        'beforeend',
+        `<div class="mt-2 rounded-xl border border-rose-200 bg-rose-50/80 p-3">
+          <div class="flex items-start gap-2">
+            <svg class="mt-0.5 h-4 w-4 shrink-0 text-rose-500" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round"><circle cx="12" cy="12" r="9"/><path d="M12 8v4M12 16h.01"/></svg>
+            <div class="min-w-0 flex-1">
+              <div class="text-[12.5px] font-medium text-rose-900">${escapeHtml(msg)}</div>
+              <div class="mt-1 text-[11px] text-rose-700/80">错误码：${escapeHtml(code)}</div>
+              ${e.detail ? `<details class="mt-1.5"><summary class="cursor-pointer text-[11px] text-rose-700/90 select-none">查看上游详情</summary><div class="mt-1 break-all rounded-md bg-white/70 p-2 font-mono text-[10.5px] leading-relaxed text-rose-900/80">${escapeHtml(String(e.detail).slice(0, 600))}</div></details>` : ''}
+              ${needSetup ? `<button class="mt-2 rounded-lg bg-rose-600 px-2.5 py-1 text-[11.5px] font-medium text-white hover:bg-rose-700" data-open-settings>去设置</button>` : ''}
+            </div>
+          </div>
+        </div>`,
+      );
+      wrap.querySelector('[data-open-settings]')?.addEventListener('click', openSettings);
+      scrollToBottom();
+    },
+  };
+}
+
+/* ============================ 发送流程 ============================ */
+
+async function send(rawText) {
+  if (state.streaming) return;
+  const text = (rawText ?? $('input').value).trim();
+  if (!text) return;
+
+  if (!state.configured) {
+    openSettings();
+    toast('请先完成模型服务配置', 'info');
+    return;
+  }
+
+  $('input').value = '';
+  $('input').style.height = 'auto';
+
+  state.history.push({ role: 'user', content: text });
+  persist();
+  renderUserMessage(text);
+
+  const bubble = createAssistantMessage(state.model);
+  const controller = new AbortController();
+  const session = state.session;
+  state.controller = controller;
+  setBusy(true);
+  setStatus('思考中…');
+
+  let usage = null;
+  let notice = '';
+
+  try {
+    const res = await fetch('/api/chat', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ message: text, model: state.model }),
+      signal: controller.signal,
+    });
+
+    const ctype = res.headers.get('content-type') || '';
+
+    // 非流式（配置/校验类错误都走 JSON）
+    if (!res.ok || ctype.includes('application/json')) {
+      const data = await res.json().catch(() => null);
+      bubble.fail(data?.error || { code: `HTTP_${res.status}`, message: '请求失败，请稍后重试。' });
+      setBusy(false);
+      setStatus('就绪');
+      return;
+    }
+    if (!res.body) {
+      bubble.fail({ code: 'NO_BODY', message: '当前浏览器不支持流式响应，请更换 Chrome / Edge / Safari 新版本。' });
+      setBusy(false);
+      return;
+    }
+
+    setStatus('生成中…');
+
+    const reader = res.body.getReader();
+    const decoder = new TextDecoder('utf-8');
+    let buffer = '';
+    let answer = '';
+    let aborted = false;
+
+    while (true) {
+      let chunk;
+      try {
+        chunk = await reader.read();
+      } catch (e) {
+        if (e?.name === 'AbortError') {
+          aborted = true;
+          break;
+        }
+        throw e;
+      }
+      if (chunk.done) break;
+
+      buffer += decoder.decode(chunk.value, { stream: true });
+
+      let nl;
+      while ((nl = buffer.indexOf('\n')) !== -1) {
+        const line = buffer.slice(0, nl).trim();
+        buffer = buffer.slice(nl + 1);
+        if (!line.startsWith('data:')) continue;
+
+        const payload = line.slice(5).trim();
+        if (!payload || payload === '[DONE]') continue;
+
+        let obj;
+        try {
+          obj = JSON.parse(payload);
+        } catch {
+          continue;
+        }
+
+        if (obj.error) {
+          bubble.fail(obj.error);
+          setBusy(false);
+          setStatus('就绪');
+          return;
+        }
+        if (obj.delta) {
+          answer += obj.delta;
+          bubble.push(obj.delta);
+        }
+        if (obj.usage) usage = obj.usage;
+        if (obj.notice) notice = obj.notice;
+      }
+    }
+
+    bubble.finish(aborted ? '\n\n_(已手动停止)_' : '');
+    if (aborted) answer += '\n\n(已手动停止)';
+
+    if (usage) {
+      const parts = [];
+      if (usage.prompt_tokens != null) parts.push(`输入 ${usage.prompt_tokens}`);
+      if (usage.completion_tokens != null) parts.push(`输出 ${usage.completion_tokens}`);
+      if (usage.total_tokens != null) parts.push(`共 ${usage.total_tokens} tokens`);
+      if (parts.length) bubble.setMeta(`<span class="text-ink-mute">· ${parts.join(' / ')}</span>`);
+    }
+    if (notice) {
+      bubble.setMeta(`<span class="rounded bg-amber-50 px-1.5 py-0.5 text-amber-700">${escapeHtml(notice)}</span>`);
+    }
+
+    if (session !== state.session) return; // 用户已经点了"新对话"，丢弃本次结果
+
+    if (answer.trim()) {
+      state.history.push({ role: 'assistant', content: answer, model: state.model });
+      persist();
+    }
+  } catch (err) {
+    if (err?.name === 'AbortError') {
+      bubble.finish('\n\n_(已手动停止)_');
+    } else {
+      console.error(err);
+      bubble.fail({
+        code: 'NETWORK',
+        message: '网络连接失败，请检查网络或稍后重试。',
+        detail: String(err?.message || err),
+      });
+    }
+  } finally {
+    state.controller = null;
+    setBusy(false);
+    setStatus('就绪');
+    restoreEmpty();
+  }
+}
+
+function stopStreaming() {
+  state.controller?.abort();
+}
+
+/* ============================ 历史持久化 ============================ */
+
+function persist() {
+  try {
+    const trimmed = state.history.slice(-60);
+    localStorage.setItem(LS.history, JSON.stringify(trimmed));
+  } catch {}
+}
+
+function loadHistory() {
+  try {
+    const arr = JSON.parse(localStorage.getItem(LS.history) || '[]');
+    if (Array.isArray(arr)) state.history = arr.filter((m) => m && typeof m.content === 'string');
+  } catch {
+    state.history = [];
+  }
+}
+
+function renderHistory() {
+  if (!state.history.length) return restoreEmpty();
+  for (const m of state.history) {
+    if (m.role === 'user') renderUserMessage(m.content);
+    else {
+      const b = createAssistantMessage(m.model || state.model);
+      b.push(m.content);
+      b.finish();
+    }
+  }
+  restoreEmpty();
+  scrollToBottom(true);
+}
+
+/* ============================ 设置抽屉 ============================ */
+
+let configLoaded = false;
+
+const drawer = () => $('drawer');
+const backdrop = () => $('backdrop');
+
+function openSettings() {
+  backdrop().classList.remove('hidden');
+  requestAnimationFrame(() => {
+    backdrop().style.opacity = '1';
+    drawer().style.transform = 'translateX(0)';
+  });
+  if (!configLoaded) loadConfig();
+}
+
+function closeSettings() {
+  backdrop().style.opacity = '0';
+  drawer().style.transform = 'translateX(100%)';
+  setTimeout(() => {
+    backdrop().classList.add('hidden');
+  }, 260);
+}
+
+function updateEndpointPreview() {
+  const id = $('accountId').value.trim();
+  const box = $('endpointPreview');
+  if (/^[0-9a-f]{32}$/i.test(id)) {
+    box.textContent = `https://api.cloudflare.com/client/v4/accounts/${id}/ai/v1/chat/completions`;
+    box.classList.remove('text-ink-soft');
+    box.classList.add('text-ink');
+  } else {
+    box.textContent = id
+      ? `https://api.cloudflare.com/client/v4/accounts/${id}/ai/v1/chat/completions`
+      : 'https://api.cloudflare.com/client/v4/accounts/{account_id}/ai/v1/chat/completions';
+    box.classList.add('text-ink-soft');
+  }
+  // 前端本地提示，避免用户白跑一次保存
+  const hint = $('accountId');
+  const bad = id.length > 0 && !/^[0-9a-f]{32}$/i.test(id);
+  hint.classList.toggle('border-rose-300', bad);
+  hint.classList.toggle('focus:ring-rose-100', bad);
+}
+
+async function loadConfig() {
+  try {
+    const res = await fetch('/api/config');
+    const data = await res.json();
+    configLoaded = true;
+    applyConfig(data);
+  } catch (e) {
+    $('cfgText').textContent = '连不上后端接口（本地预览需先 npm run dev）';
+    $('cfgDot').className = 'h-2 w-2 shrink-0 rounded-full bg-rose-400';
+  }
+}
+
+function applyConfig(data) {
+  state.configured = Boolean(data?.configured);
+
+  $('accountId').value = data?.account_id || '';
+  $('apiToken').value = '';
+  $('apiToken').placeholder = data?.token_masked
+    ? `${data.token_masked}（留空则不修改）`
+    : 'cfut_...';
+
+  if (data?.admin_required) $('advWrap').classList.remove('hidden');
+  else $('advWrap').classList.add('hidden');
+
+  $('adminToken').value = sessionStorage.getItem(LS.admin) || '';
+
+  const dot = $('cfgDot');
+  const txt = $('cfgText');
+  if (state.configured) {
+    dot.className = 'h-2 w-2 shrink-0 rounded-full bg-emerald-500';
+    txt.innerHTML = `已配置 · Token <span class="font-mono">${escapeHtml(data.token_masked || '')}</span>${data.updated_at ? ` · ${escapeHtml(data.updated_at)}` : ''}`;
+    $('banner').classList.add('hidden');
+  } else {
+    dot.className = 'h-2 w-2 shrink-0 rounded-full bg-amber-400';
+    txt.textContent = '未配置：填写下方两项后保存即可开始对话';
+    $('banner').classList.remove('hidden');
+  }
+
+  updateEndpointPreview();
+  $('tokenHint').textContent = data?.configured
+    ? '已保存过 Token。如需更换请直接填写新的；留空即保持不变。'
+    : '建议创建仅含 "Workers AI: Read"（或 Edit）权限的 Token，泄漏风险最小。';
+}
+
+async function saveConfig(e) {
+  e.preventDefault();
+  const btn = $('btnSave');
+  const msg = $('saveMsg');
+  msg.classList.add('hidden');
+
+  const account_id = $('accountId').value.trim();
+  const api_token = $('apiToken').value.trim();
+  const admin = $('adminToken').value.trim();
+
+  if (!/^[0-9a-f]{32}$/i.test(account_id)) {
+    showSaveMsg('Account ID 应为 32 位十六进制字符', false);
+    $('accountId').focus();
+    return;
+  }
+  if (!state.configured && !api_token) {
+    showSaveMsg('请填写 API Token', false);
+    $('apiToken').focus();
+    return;
+  }
+
+  btn.disabled = true;
+  btn.textContent = '保存中…';
+
+  try {
+    const headers = { 'Content-Type': 'application/json' };
+    if (admin) headers['x-admin-token'] = admin;
+
+    const res = await fetch('/api/config', {
+      method: 'POST',
+      headers,
+      body: JSON.stringify({ account_id, api_token }),
+    });
+    const data = await res.json().catch(() => null);
+
+    if (!res.ok || !data?.ok) {
+      showSaveMsg(data?.error?.message || '保存失败，请稍后重试', false);
+      if (data?.error?.code === 'ADMIN_REQUIRED') $('advWrap').classList.remove('hidden');
+      return;
+    }
+
+    sessionStorage.setItem(LS.admin, admin);
+    configLoaded = true;
+    applyConfig({ ...data, configured: true, updated_at: '刚刚' });
+    $('apiToken').value = '';
+
+    if (data.warning) {
+      showSaveMsg(data.warning, 'warn');
+      toast(data.warning, 'info');
+    } else {
+      showSaveMsg('配置已保存到 D1，可以开始对话了', true);
+      toast('配置已保存', 'ok');
+    }
+  } catch (err) {
+    showSaveMsg('网络异常，保存失败：' + (err?.message || err), false);
+  } finally {
+    btn.disabled = false;
+    btn.textContent = '保存配置';
+  }
+}
+
+function showSaveMsg(text, ok) {
+  const msg = $('saveMsg');
+  msg.classList.remove('hidden');
+  msg.className = 'mb-2.5 rounded-lg px-3 py-2 text-[12px] ' +
+    (ok === 'warn'
+      ? 'border border-amber-200 bg-amber-50 text-amber-800'
+      : ok
+        ? 'border border-emerald-200 bg-emerald-50 text-emerald-800'
+        : 'border border-rose-200 bg-rose-50 text-rose-800');
+  msg.textContent = text;
+}
+
+/* ============================ 初始化 ============================ */
+
+const SUGGESTIONS = [
+  { t: '用三句话解释什么是 SSE 流式响应', i: '⚡' },
+  { t: '帮我写一个 Cloudflare Worker 的 CORS 中间件', i: '🧩' },
+  { t: 'D1 和 KV 该怎么选？给个对比表', i: '🗂️' },
+  { t: '把这段需求拆成开发任务清单：做一个待办小程序', i: '📋' },
+];
+
+function renderSuggestions() {
+  const box = $('suggestions');
+  box.innerHTML = SUGGESTIONS.map(
+    (s) => `<button class="group flex items-center gap-2.5 rounded-xl border border-slate-200 bg-white px-3.5 py-3 text-left text-[12.5px] text-ink-soft shadow-sm transition hover:border-brand-100 hover:bg-brand-50/40 hover:text-ink" data-q="${escapeHtml(s.t)}">
+      <span class="text-[15px]">${s.i}</span><span class="flex-1">${escapeHtml(s.t)}</span>
+    </button>`,
+  ).join('');
+  box.querySelectorAll('[data-q]').forEach((b) =>
+    b.addEventListener('click', () => {
+      const q = b.getAttribute('data-q');
+      if (!state.configured) {
+        $('input').value = q;
+        openSettings();
+        toast('请先完成配置，问题已帮你填好了', 'info');
+        return;
+      }
+      send(q);
+    }),
+  );
+}
+
+function renderModelSelect() {
+  const sel = $('modelSelect');
+  sel.innerHTML = state.models
+    .map((m) => `<option value="${escapeHtml(m.id)}">${escapeHtml(m.label)} · ${escapeHtml(m.desc || '')}</option>`)
+    .join('');
+  sel.value = state.model;
+  sel.addEventListener('change', () => {
+    state.model = sel.value;
+    localStorage.setItem(LS.model, state.model);
+    toast(`已切换到 ${modelInfo(state.model).label}`, 'info');
+  });
+}
+
+async function bootstrap() {
+  renderSuggestions();
+  loadHistory();
+
+  // 模型列表
+  try {
+    const res = await fetch('/api/models');
+    const data = await res.json();
+    state.models = Array.isArray(data?.models) ? data.models : [];
+    const saved = localStorage.getItem(LS.model);
+    const fallback = data?.default || state.models[0]?.id || '@cf/meta/llama-3.1-8b-instruct';
+    state.model = state.models.some((m) => m.id === saved) ? saved : fallback;
+    renderModelSelect();
+  } catch {
+    state.models = [];
+    state.model = '@cf/meta/llama-3.1-8b-instruct';
+    $('modelSelect').innerHTML = `<option>${state.model}</option>`;
+  }
+
+  // 配置状态
+  await loadConfig();
+  renderHistory();
+
+  // 事件
+  $('btnSettings').addEventListener('click', openSettings);
+  $('bannerBtn').addEventListener('click', openSettings);
+  $('btnCloseDrawer').addEventListener('click', closeSettings);
+  backdrop().addEventListener('click', closeSettings);
+  $('configForm').addEventListener('submit', saveConfig);
+  $('accountId').addEventListener('input', updateEndpointPreview);
+
+  $('btnEye').addEventListener('click', () => {
+    const inp = $('apiToken');
+    inp.type = inp.type === 'password' ? 'text' : 'password';
+  });
+
+  $('btnClear').addEventListener('click', () => {
+    if (state.streaming) stopStreaming();
+    state.session += 1;
+    state.history = [];
+    persist();
+    $('chatList').innerHTML = '';
+    restoreEmpty();
+    setStatus('就绪');
+    toast('已开启新对话', 'ok');
+  });
+
+  $('composer').addEventListener('submit', (e) => {
+    e.preventDefault();
+    if (state.streaming) return stopStreaming();
+    send();
+  });
+
+  const input = $('input');
+  input.addEventListener('keydown', (e) => {
+    if (e.key === 'Enter' && !e.shiftKey && !e.isComposing) {
+      e.preventDefault();
+      if (state.streaming) return;
+      send();
+    }
+  });
+  input.addEventListener('input', () => {
+    input.style.height = 'auto';
+    input.style.height = Math.min(input.scrollHeight, window.innerHeight * 0.4) + 'px';
+  });
+
+  // 抽屉 Esc 关闭
+  document.addEventListener('keydown', (e) => {
+    if (e.key === 'Escape') closeSettings();
+  });
+
+  input.focus();
+}
+
+document.addEventListener('DOMContentLoaded', bootstrap);

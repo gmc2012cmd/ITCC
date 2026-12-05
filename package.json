@@ -1,0 +1,18 @@
+{
+  "name": "cf-ai-chat",
+  "version": "1.0.0",
+  "private": true,
+  "type": "module",
+  "description": "Cloudflare Workers + D1 轻量级 AI 聊天站（无记忆 / SSE 流式）",
+  "scripts": {
+    "dev": "wrangler dev",
+    "deploy": "wrangler deploy",
+    "db:init": "wrangler d1 execute ai_chat_db --remote --file=./schema.sql",
+    "db:init:local": "wrangler d1 execute ai_chat_db --local --file=./schema.sql",
+    "db:show": "wrangler d1 execute ai_chat_db --remote --command=\"SELECT id, account_id, substr(api_token,1,8)||'...' AS token, updated_at FROM sys_config\"",
+    "logs": "wrangler tail"
+  },
+  "devDependencies": {
+    "wrangler": "^4.30.0"
+  }
+}

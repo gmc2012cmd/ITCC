@@ -1,0 +1,37 @@
+#:schema node_modules/wrangler/config-schema.json
+name = "ITCC"
+main = "src/index.js"
+compatibility_date = "2025-06-01"
+
+# ─────────────────────────────────────────────────────────────
+# 前端静态资源（等价于 Pages，同源部署，无需处理 CORS）
+# 构建产物目录：./public  →  访问 / 时返回 public/index.html
+# ─────────────────────────────────────────────────────────────
+[assets]
+directory = "./public"
+binding = "ASSETS"
+html_handling = "auto-trailing-slash"
+
+# ─────────────────────────────────────────────────────────────
+# D1 数据库绑定：代码里通过 env.DB 访问
+# database_name 必须与你在 Cloudflare 上创建的库名一致
+# ─────────────────────────────────────────────────────────────
+[[d1_databases]]
+binding = "DB"
+database_name = "ai_chat_db"
+database_id = "18b2dd72-2866-49db-8ea0-6b099cf5739d"
+
+# ─────────────────────────────────────────────────────────────
+# 普通环境变量（非敏感）。敏感项请用 secret，不要写在这里：
+#   npx wrangler secret put ADMIN_TOKEN
+# ─────────────────────────────────────────────────────────────
+[vars]
+# 单次请求允许的最大输入字符数
+MAX_INPUT_CHARS = "4000"
+# 单次回复最大 token 数（调小可省额度）
+MAX_OUTPUT_TOKENS = "1024"
+
+# 日志（可选，排查 401/429 时很有用）
+[observability]
+enabled = true
+head_sampling_rate = 1

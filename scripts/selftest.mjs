@@ -1,0 +1,312 @@
+/**
+ * 离线自测：不需要部署、不消耗额度，验证 Worker 的路由 / D1 读写 / SSE 归一化 / 错误翻译
+ * 运行：node scripts/selftest.mjs
+ */
+import worker from '../src/index.js';
+
+/* ---------------- 假的 D1 ---------------- */
+function makeDB() {
+  const store = { row: null };
+  return {
+    _store: store,
+    prepare(sql) {
+      const self = { args: [] };
+      self.bind = (...a) => {
+        self.args = a;
+        return self;
+      };
+      self.first = async () => {
+        if (/FROM sys_config/i.test(sql)) return store.row;
+        return null;
+      };
+      self.run = async () => {
+        if (/INSERT INTO sys_config/i.test(sql)) {
+          store.row = {
+            account_id: self.args[0],
+            api_token: self.args[1],
+            updated_at: '2026-12-05 10:00:00',
+          };
+        }
+        return { success: true };
+      };
+      return self;
+    },
+  };
+}
+
+const env = {
+  DB: makeDB(),
+  MAX_INPUT_CHARS: '4000',
+  MAX_OUTPUT_TOKENS: '1024',
+  ASSETS: { fetch: async () => new Response('static', { status: 200 }) },
+};
+
+/* ---------------- 假的上游 ---------------- */
+let lastUpstream = null;
+
+function sseResponse(chunks) {
+  const enc = new TextEncoder();
+  return new Response(
+    new ReadableStream({
+      start(c) {
+        for (const ch of chunks) c.enqueue(enc.encode(ch));
+        c.close();
+      },
+    }),
+    { status: 200, headers: { 'Content-Type': 'text/event-stream' } },
+  );
+}
+
+globalThis.fetch = async (url, init) => {
+  lastUpstream = { url: String(url), init, body: JSON.parse(init.body) };
+  const mode = globalThis.__MODE__ || 'normal';
+
+  if (mode === 'openai-stream') {
+    return sseResponse([
+      'data: {"choices":[{"delta":{"role":"assistant"}}]}\n\n',
+      'data: {"choices":[{"delta":{"content":"你好"}}]}\n\n',
+      'data: {"choices":[{"delta":{"content":"，世界"}}]}\n\n',
+      'data: {"choices":[{"delta":{},"finish_reason":"stop"}],"usage":{"prompt_tokens":12,"completion_tokens":5,"total_tokens":17}}\n\n',
+      'data: [DONE]\n\n',
+    ]);
+  }
+  if (mode === 'native-stream') {
+    return sseResponse(['data: {"response":"原生"}\n\n', 'data: {"response":"格式"}\n\n', 'data: [DONE]\n\n']);
+  }
+  if (mode === 'length') {
+    return sseResponse([
+      'data: {"choices":[{"delta":{"content":"被截断"}}]}\n\n',
+      'data: {"choices":[{"delta":{},"finish_reason":"length"}]}\n\n',
+      'data: [DONE]\n\n',
+    ]);
+  }
+  if (mode === 'stream-error') {
+    return sseResponse(['data: {"error":{"message":"internal inference error"}}\n\n']);
+  }
+  if (mode === 'auth') {
+    return new Response(
+      JSON.stringify({ success: false, errors: [{ code: 10000, message: 'Authentication error' }] }),
+      { status: 401, headers: { 'Content-Type': 'application/json' } },
+    );
+  }
+  if (mode === 'quota') {
+    return new Response(JSON.stringify({ errors: [{ message: 'Insufficient free allocation / quota exceeded' }] }), {
+      status: 429,
+      headers: { 'Content-Type': 'application/json' },
+    });
+  }
+  if (mode === 'maxtokens') {
+    return new Response(JSON.stringify({ errors: [{ message: 'prompt is too long: max_tokens exceeded (context_length)' }] }), {
+      status: 400,
+      headers: { 'Content-Type': 'application/json' },
+    });
+  }
+  return new Response('not found', { status: 404 });
+};
+
+/* ---------------- 测试小工具 ---------------- */
+let pass = 0;
+let fail = 0;
+function check(name, cond, extra = '') {
+  if (cond) {
+    pass++;
+    console.log(`  ✓ ${name}`);
+  } else {
+    fail++;
+    console.log(`  ✗ ${name} ${extra}`);
+  }
+}
+
+const call = (path, opts = {}) => worker.fetch(new Request('https://x.dev' + path, opts), env, {});
+
+async function readFrames(res) {
+  const text = await res.text();
+  return text
+    .split('\n')
+    .filter((l) => l.startsWith('data:'))
+    .map((l) => JSON.parse(l.slice(5).trim()));
+}
+
+/* ---------------- 开始 ---------------- */
+console.log('\n[1] 模型列表 / 静态资源');
+{
+  const r = await call('/api/models');
+  const j = await r.json();
+  check('返回 3 个模型', j.models.length === 3);
+  check('默认是 llama-3.1-8b', j.default === '@cf/meta/llama-3.1-8b-instruct');
+  check(
+    '模型 id 与需求一致',
+    j.models.map((m) => m.id).join() ===
+      '@cf/meta/llama-3.1-8b-instruct,@cf/openai/gpt-oss-20b,@cf/meta/llama-3.3-70b-instruct-fp8-fast',
+  );
+  const s = await call('/some-page');
+  check('非 /api 走静态资源', (await s.text()) === 'static');
+}
+
+console.log('\n[2] 未配置时的配置状态');
+{
+  const j = await (await call('/api/config')).json();
+  check('configured=false', j.configured === false);
+  check('admin_required=false', j.admin_required === false);
+}
+
+console.log('\n[3] 保存配置（校验 + UPSERT + 打码）');
+{
+  let r = await call('/api/config', {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ account_id: 'oops', api_token: 'cfut_abc' }),
+  });
+  check('错误的 Account ID 被拒', r.status === 400);
+
+  r = await call('/api/config', {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ account_id: '1a2b3c4d5e6f7a8b9c0d1e2f3a4b5c6d', api_token: 'cfut_test_1234567890abcd' }),
+  });
+  const j = await r.json();
+  check('保存成功', r.ok && j.ok === true);
+  check('Token 打码', j.token_masked.startsWith('cfut_tes') && !j.token_masked.includes('1234567890'), j.token_masked);
+  check('拼出正确端点', j.endpoint === 'https://api.cloudflare.com/client/v4/accounts/1a2b3c4d5e6f7a8b9c0d1e2f3a4b5c6d/ai/v1/chat/completions', j.endpoint);
+
+  const g = await (await call('/api/config')).json();
+  check('GET 显示已配置', g.configured === true);
+  check('GET 不泄漏明文 Token', !JSON.stringify(g).includes('1234567890'));
+
+  r = await call('/api/config', {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ account_id: '1a2b3c4d5e6f7a8b9c0d1e2f3a4b5c6d', api_token: '' }),
+  });
+  check('Token 留空 → 沿用旧值', (await r.json()).ok === true && env.DB._store.row.api_token.includes('1234567890'));
+}
+
+console.log('\n[4] 对话：无记忆 + OpenAI 流式归一化');
+{
+  globalThis.__MODE__ = 'openai-stream';
+  const r = await call('/api/chat', {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ message: '你好呀', model: '@cf/meta/llama-3.1-8b-instruct', history: [{ role: 'user', content: '旧消息' }] }),
+  });
+  check('返回 SSE 类型', (r.headers.get('content-type') || '').includes('text/event-stream'));
+  const frames = await readFrames(r);
+  const text = frames.filter((f) => f.delta).map((f) => f.delta).join('');
+  check('增量拼接正确', text === '你好，世界', text);
+  check('有 usage 帧', frames.some((f) => f.usage?.total_tokens === 17));
+  const done = frames.find((f) => f.done);
+  check('有 done 帧', Boolean(done));
+  check('上游只收到 2 条消息（无历史）', lastUpstream.body.messages.length === 2);
+  check('上游 system + user 结构正确', lastUpstream.body.messages[1].content === '你好呀');
+  check('上游 Authorization 正确', lastUpstream.init.headers.Authorization === 'Bearer cfut_test_1234567890abcd');
+  check('请求上正确的端点', lastUpstream.url.includes('/accounts/1a2b3c4d5e6f7a8b9c0d1e2f3a4b5c6d/ai/v1/chat/completions'));
+  check('stream=true', lastUpstream.body.stream === true);
+}
+
+console.log('\n[5] 对话：Cloudflare 原生格式 & length 截断提示');
+{
+  globalThis.__MODE__ = 'native-stream';
+  let frames = await readFrames(
+    await call('/api/chat', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ message: 'hi', model: '@cf/openai/gpt-oss-20b' }),
+    }),
+  );
+  check('原生 response 字段被识别', frames.filter((f) => f.delta).map((f) => f.delta).join('') === '原生格式');
+
+  globalThis.__MODE__ = 'length';
+  frames = await readFrames(
+    await call('/api/chat', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ message: 'hi', model: '@cf/meta/llama-3.3-70b-instruct-fp8-fast' }),
+    }),
+  );
+  const done = frames.find((f) => f.done);
+  check('finish_reason=length 带中文提示', done?.finish_reason === 'length' && /长度上限/.test(done.notice || ''));
+}
+
+console.log('\n[6] 错误翻译成中文');
+{
+  const cases = [
+    ['auth', 401, 'AUTH_FAILED', /Token 无效/],
+    ['quota', 402, 'QUOTA_EXCEEDED', /额度/],
+    ['maxtokens', 413, 'MAX_TOKENS', /MAX_TOKENS|上限/],
+  ];
+  for (const [mode, wantStatus, wantCode, re] of cases) {
+    globalThis.__MODE__ = mode;
+    const r = await call('/api/chat', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ message: 'hi', model: '@cf/meta/llama-3.1-8b-instruct' }),
+    });
+    const j = await r.json();
+    check(
+      `${mode} → ${wantCode}`,
+      r.status === wantStatus && j.error?.code === wantCode && re.test(j.error.message),
+      `got ${r.status} ${j.error?.code} ${j.error?.message}`,
+    );
+  }
+
+  globalThis.__MODE__ = 'openai-stream';
+  const r2 = await call('/api/chat', {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ message: 'hi', model: 'gpt-4o-hack' }),
+  });
+  check('非白名单模型回落到默认模型', lastUpstream.body.model === '@cf/meta/llama-3.1-8b-instruct');
+  await r2.text();
+}
+
+console.log('\n[7] 入参校验');
+{
+  let r = await call('/api/chat', {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ message: '   ' }),
+  });
+  check('空消息 → EMPTY_MESSAGE', (await r.json()).error.code === 'EMPTY_MESSAGE');
+
+  r = await call('/api/chat', {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ message: 'x'.repeat(4001) }),
+  });
+  check('超长输入 → TOO_LONG', (await r.json()).error.code === 'TOO_LONG');
+
+  r = await call('/api/chat', { method: 'POST', body: 'not json' });
+  check('非法 JSON → BAD_JSON', (await r.json()).error.code === 'BAD_JSON');
+
+  r = await call('/api/nope');
+  check('未知接口 → 404', r.status === 404);
+}
+
+console.log('\n[8] 管理口令保护');
+{
+  const env2 = { ...env, ADMIN_TOKEN: 's3cret' };
+  let r = await worker.fetch(
+    new Request('https://x.dev/api/config', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ account_id: '1a2b3c4d5e6f7a8b9c0d1e2f3a4b5c6d', api_token: 'cfut_x' }),
+    }),
+    env2,
+    {},
+  );
+  check('无口令 → 401', (await r.json()).error.code === 'ADMIN_REQUIRED');
+
+  r = await worker.fetch(
+    new Request('https://x.dev/api/config', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', 'x-admin-token': 's3cret' },
+      body: JSON.stringify({ account_id: '1a2b3c4d5e6f7a8b9c0d1e2f3a4b5c6d', api_token: 'cfut_x' }),
+    }),
+    env2,
+    {},
+  );
+  check('带对口令 → 成功', (await r.json()).ok === true);
+}
+
+console.log(`\n结果：${pass} 通过，${fail} 失败\n`);
+process.exit(fail ? 1 : 0);

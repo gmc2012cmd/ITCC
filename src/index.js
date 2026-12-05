@@ -1,0 +1,493 @@
+/**
+ * ============================================================
+ *  Cloudflare Workers · AI Chat 后端
+ *  路由：
+ *    GET  /api/models   模型列表
+ *    GET  /api/config   配置状态（Token 打码）
+ *    POST /api/config   保存 Account ID + API Token 到 D1
+ *    POST /api/chat     无记忆对话，SSE 流式转发
+ *  绑定：env.DB (D1) / env.ASSETS (静态资源)
+ * ============================================================
+ */
+
+/* ------------------------------ 常量 ------------------------------ */
+
+const MODELS = [
+  {
+    id: '@cf/meta/llama-3.1-8b-instruct',
+    label: 'Llama 3.1 8B',
+    vendor: 'Meta',
+    desc: '极速省额度',
+    badge: '默认',
+  },
+  {
+    id: '@cf/openai/gpt-oss-20b',
+    label: 'GPT-OSS 20B',
+    vendor: 'OpenAI',
+    desc: '中等推理能力',
+    badge: '推荐',
+  },
+  {
+    id: '@cf/meta/llama-3.3-70b-instruct-fp8-fast',
+    label: 'Llama 3.3 70B',
+    vendor: 'Meta',
+    desc: '适合复杂任务',
+    badge: '强力',
+  },
+];
+
+const DEFAULT_MODEL = MODELS[0].id;
+
+// 无记忆对话：每次请求只带 系统提示 + 当前这一句
+const SYSTEM_PROMPT =
+  '你是一个专业、简洁的中文 AI 助手。回答使用 Markdown 排版，代码放在带语言标注的代码块中。不确定的信息请直接说明不确定，不要编造。';
+
+const DEFAULT_MAX_INPUT = 4000;
+const DEFAULT_MAX_OUTPUT = 1024;
+
+/* ------------------------------ 入口 ------------------------------ */
+
+export default {
+  async fetch(request, env, ctx) {
+    const url = new URL(request.url);
+
+    // 预检（同源部署其实用不到，方便你前后端分离时复用）
+    if (request.method === 'OPTIONS') {
+      return new Response(null, { status: 204, headers: corsHeaders(request) });
+    }
+
+    if (!url.pathname.startsWith('/api/')) {
+      // 交给静态资源（public 目录）
+      return env.ASSETS.fetch(request);
+    }
+
+    try {
+      if (url.pathname === '/api/models' && request.method === 'GET') {
+        return getModels(request, env);
+      }
+      if (url.pathname === '/api/config' && request.method === 'GET') {
+        return getConfig(request, env);
+      }
+      if (url.pathname === '/api/config' && request.method === 'POST') {
+        return saveConfig(request, env);
+      }
+      if (url.pathname === '/api/chat' && request.method === 'POST') {
+        return chat(request, env);
+      }
+      return fail(request, 'NOT_FOUND', '接口不存在，请检查请求路径与方法。', 404);
+    } catch (err) {
+      // 兜底：任何时候都不要把原始堆栈直接抛给浏览器
+      console.error('[worker] unhandled', err?.stack || err);
+      return fail(
+        request,
+        'INTERNAL',
+        '服务器内部错误，请稍后重试。如果持续出现，请查看 Worker 实时日志。',
+        500,
+        String(err?.message || err),
+      );
+    }
+  },
+};
+
+/* --------------------------- 响应工具 --------------------------- */
+
+function corsHeaders(request) {
+  const origin = request.headers.get('Origin') || '*';
+  return {
+    'Access-Control-Allow-Origin': origin,
+    'Access-Control-Allow-Methods': 'GET,POST,OPTIONS',
+    'Access-Control-Allow-Headers': 'Content-Type,x-admin-token',
+    'Access-Control-Max-Age': '86400',
+    Vary: 'Origin',
+  };
+}
+
+function json(request, body, status = 200) {
+  return new Response(JSON.stringify(body), {
+    status,
+    headers: {
+      'Content-Type': 'application/json; charset=utf-8',
+      'Cache-Control': 'no-store',
+      ...corsHeaders(request),
+    },
+  });
+}
+
+/** 统一错误信封：{ ok:false, error:{ code, message, detail } } */
+function fail(request, code, message, status = 400, detail) {
+  return json(request, { ok: false, error: { code, message, detail } }, status);
+}
+
+/* --------------------------- 配置读取 --------------------------- */
+
+async function readConfig(env) {
+  const row = await env.DB.prepare(
+    'SELECT account_id, api_token, updated_at FROM sys_config WHERE id = 1',
+  ).first();
+  return row || null;
+}
+
+function maskToken(token) {
+  if (!token) return '';
+  const t = String(token);
+  if (t.length <= 12) return '••••••';
+  return `${t.slice(0, 8)}••••${t.slice(-4)}`;
+}
+
+/* ---------------------------- 路由实现 ---------------------------- */
+
+function getModels(request) {
+  return json(request, { ok: true, default: DEFAULT_MODEL, models: MODELS });
+}
+
+async function getConfig(request, env) {
+  const row = await readConfig(env);
+  return json(request, {
+    ok: true,
+    configured: Boolean(row?.api_token && row?.account_id),
+    account_id: row?.account_id || '',
+    token_masked: maskToken(row?.api_token),
+    updated_at: row?.updated_at || null,
+    // 若设置了 ADMIN_TOKEN secret，前端需在保存时带上 x-admin-token
+    admin_required: Boolean(env.ADMIN_TOKEN),
+    endpoint_example: row?.account_id ? aiEndpoint(row.account_id) : '',
+  });
+}
+
+async function saveConfig(request, env) {
+  // 可选的管理口令：设置了 secret 才校验（防止配置页被陌生人改掉）
+  if (env.ADMIN_TOKEN) {
+    const got = request.headers.get('x-admin-token') || '';
+    if (got !== env.ADMIN_TOKEN) {
+      return fail(
+        request,
+        'ADMIN_REQUIRED',
+        '管理员口令不正确，无法修改配置（在设置页"高级"里填写）。',
+        401,
+      );
+    }
+  }
+
+  let body;
+  try {
+    body = await request.json();
+  } catch {
+    return fail(request, 'BAD_JSON', '请求体不是合法的 JSON。', 400);
+  }
+
+  const accountId = String(body?.account_id || '').trim();
+  const rawToken = String(body?.api_token || '').trim();
+
+  if (!/^[0-9a-f]{32}$/i.test(accountId)) {
+    return fail(
+      request,
+      'BAD_ACCOUNT_ID',
+      'Account ID 格式不正确：应为 32 位十六进制字符（Cloudflare 控制台右侧栏可复制）。',
+      400,
+    );
+  }
+
+  const existing = await readConfig(env);
+  // 允许只改 Account ID：Token 留空则沿用旧值
+  let token = rawToken || existing?.api_token || '';
+  if (!token) {
+    return fail(request, 'BAD_TOKEN', '请填写 API Token（以 cfut_ 开头）。', 400);
+  }
+
+  let warning;
+  if (!token.startsWith('cfut_')) {
+    // 按需求校验前缀，但不硬拦：真实环境里 Token 形态可能不同
+    warning = 'Token 不是以 cfut_ 开头，已按原样保存，请确认该 Token 具备 Workers AI 权限。';
+  }
+
+  await env.DB.prepare(
+    `INSERT INTO sys_config (id, account_id, api_token, updated_at)
+     VALUES (1, ?1, ?2, datetime('now'))
+     ON CONFLICT(id) DO UPDATE SET
+       account_id = excluded.account_id,
+       api_token  = excluded.api_token,
+       updated_at = excluded.updated_at`,
+  )
+    .bind(accountId, token)
+    .run();
+
+  return json(request, {
+    ok: true,
+    configured: true,
+    account_id: accountId,
+    token_masked: maskToken(token),
+    endpoint: aiEndpoint(accountId),
+    warning,
+  });
+}
+
+/* --------------------------- 核心：对话 --------------------------- */
+
+function aiEndpoint(accountId) {
+  return `https://api.cloudflare.com/client/v4/accounts/${accountId}/ai/v1/chat/completions`;
+}
+
+async function chat(request, env) {
+  /* 1. 入参校验 */
+  let body;
+  try {
+    body = await request.json();
+  } catch {
+    return fail(request, 'BAD_JSON', '请求体不是合法的 JSON。', 400);
+  }
+
+  const message = String(body?.message ?? '').trim();
+  const model = MODELS.some((m) => m.id === body?.model) ? body.model : DEFAULT_MODEL;
+  const maxInput = Number(env.MAX_INPUT_CHARS) || DEFAULT_MAX_INPUT;
+
+  if (!message) {
+    return fail(request, 'EMPTY_MESSAGE', '请输入内容后再发送。', 400);
+  }
+  if (message.length > maxInput) {
+    return fail(
+      request,
+      'TOO_LONG',
+      `输入过长（${message.length} 字），单次最多 ${maxInput} 字。请分段提问。`,
+      400,
+    );
+  }
+
+  /* 2. 读配置 */
+  const cfg = await readConfig(env);
+  if (!cfg?.api_token || !cfg?.account_id) {
+    return fail(
+      request,
+      'NOT_CONFIGURED',
+      '尚未完成配置。请点击右上角"设置"，填写 Cloudflare Account ID 和 API Token。',
+      412,
+    );
+  }
+
+  /* 3. 组装上游请求 —— 注意：不带任何历史消息 */
+  const payload = {
+    model,
+    messages: [
+      { role: 'system', content: SYSTEM_PROMPT },
+      { role: 'user', content: message },
+    ],
+    stream: true,
+    temperature: 0.7,
+    max_tokens: Number(env.MAX_OUTPUT_TOKENS) || DEFAULT_MAX_OUTPUT,
+  };
+
+  let upstream = await callUpstream(cfg, payload);
+
+  // 少数模型不接受 max_tokens：去掉重试一次
+  if (upstream.status === 400) {
+    const peek = await upstream.clone().text();
+    if (/max_tokens|max_output_tokens/i.test(peek)) {
+      delete payload.max_tokens;
+      upstream = await callUpstream(cfg, payload);
+    }
+  }
+
+  /* 4. 上游报错 → 翻译成中文 */
+  if (!upstream.ok) {
+    const raw = await upstream.text();
+    const info = translateUpstreamError(upstream.status, raw);
+    console.error('[chat] upstream error', upstream.status, raw.slice(0, 400));
+    return json(request, { ok: false, error: info }, info.status);
+  }
+
+  /* 5. 归一化 SSE：前端只认 {delta} / {usage} / {done} / {error} */
+  return new Response(pipeSSE(upstream.body), {
+    status: 200,
+    headers: {
+      'Content-Type': 'text/event-stream; charset=utf-8',
+      'Cache-Control': 'no-cache, no-transform',
+      Connection: 'keep-alive',
+      'X-Accel-Buffering': 'no',
+      ...corsHeaders(request),
+    },
+  });
+}
+
+function callUpstream(cfg, payload) {
+  return fetch(aiEndpoint(cfg.account_id), {
+    method: 'POST',
+    headers: {
+      Authorization: `Bearer ${cfg.api_token}`,
+      'Content-Type': 'application/json',
+      Accept: 'text/event-stream',
+    },
+    body: JSON.stringify(payload),
+  });
+}
+
+/**
+ * 把上游的 SSE（OpenAI 兼容格式 / Cloudflare 原生格式）统一成
+ *   data: {"delta":"..."}  增量文本
+ *   data: {"usage":{...}}  用量
+ *   data: {"error":{...}}  流中错误
+ *   data: {"done":true}    结束
+ */
+function pipeSSE(upstreamBody) {
+  const encoder = new TextEncoder();
+  const decoder = new TextDecoder();
+
+  return new ReadableStream({
+    async start(controller) {
+      const send = (obj) =>
+        controller.enqueue(encoder.encode(`data: ${JSON.stringify(obj)}\n\n`));
+
+      const reader = upstreamBody.getReader();
+      let buffer = '';
+      let finishReason = null;
+
+      try {
+        while (true) {
+          const { done, value } = await reader.read();
+          if (done) break;
+
+          buffer += decoder.decode(value, { stream: true });
+
+          let idx;
+          while ((idx = buffer.indexOf('\n')) !== -1) {
+            const line = buffer.slice(0, idx).replace(/\r$/, '').trim();
+            buffer = buffer.slice(idx + 1);
+
+            if (!line || line.startsWith(':')) continue;
+
+            const data = line.startsWith('data:')
+              ? line.slice(5).trim()
+              : line.startsWith('{')
+                ? line // 有的上游直接吐裸 JSON
+                : null;
+            if (!data) continue;
+
+            if (data === '[DONE]') continue;
+
+            let obj;
+            try {
+              obj = JSON.parse(data);
+            } catch {
+              continue;
+            }
+
+            const err = pickStreamError(obj);
+            if (err) {
+              send({ error: translateUpstreamError(err.status || 500, JSON.stringify(obj)) });
+              continue;
+            }
+
+            const delta = pickDelta(obj);
+            if (delta) send({ delta });
+
+            const fr = obj?.choices?.[0]?.finish_reason;
+            if (fr) finishReason = fr;
+
+            if (obj?.usage) send({ usage: obj.usage });
+          }
+        }
+
+        send({
+          done: true,
+          finish_reason: finishReason,
+          notice:
+            finishReason === 'length'
+              ? '回复已达到长度上限被截断，可以发送"继续"或缩小问题范围。'
+              : undefined,
+        });
+      } catch (err) {
+        console.error('[stream] broken', err?.message);
+        send({
+          error: {
+            code: 'STREAM_BREAK',
+            message: '流式连接中断了，请重试。',
+            detail: String(err?.message || err),
+          },
+        });
+      } finally {
+        controller.close();
+        try {
+          reader.releaseLock();
+        } catch {}
+      }
+    },
+  });
+}
+
+/** 从各种上游分片里抠出增量文本 */
+function pickDelta(obj) {
+  // 1) OpenAI 兼容流
+  const choice = obj?.choices?.[0];
+  if (choice) {
+    const c = choice.delta?.content ?? choice.message?.content ?? choice.text;
+    if (typeof c === 'string') return c;
+  }
+  // 2) Cloudflare 原生流 { response: "..." }
+  if (typeof obj?.response === 'string') return obj.response;
+  // 3) 嵌套 result
+  if (typeof obj?.result?.response === 'string') return obj.result.response;
+  return '';
+}
+
+function pickStreamError(obj) {
+  if (obj?.error) return { status: obj.error.status || 500 };
+  if (Array.isArray(obj?.errors) && obj.errors.length) return { status: 500 };
+  if (obj?.success === false) return { status: 500 };
+  return null;
+}
+
+/* ------------------------- 错误翻译（中文） ------------------------- */
+
+function translateUpstreamError(status, rawText) {
+  let raw = rawText || '';
+  let msg = '';
+  try {
+    const p = JSON.parse(raw);
+    msg =
+      p?.errors?.[0]?.message ||
+      p?.error?.message ||
+      p?.error?.detail ||
+      p?.message ||
+      (typeof p?.error === 'string' ? p.error : '') ||
+      '';
+    if (!msg && p?.errors) msg = JSON.stringify(p.errors);
+  } catch {
+    msg = raw.slice(0, 300);
+  }
+
+  const text = `${msg} ${raw}`.toLowerCase();
+  const wrap = (code, message, httpStatus = status) => ({
+    code,
+    message,
+    detail: `上游返回 ${status}：${msg || raw.slice(0, 200) || '无详细信息'}`,
+    status: httpStatus,
+  });
+
+  // 上下文 / 输出长度超限
+  if (/max_tokens|max_output_tokens|context_length|context window|too many tokens|prompt is too long/.test(text)) {
+    return wrap('MAX_TOKENS', '内容超出模型上限（MAX_TOKENS）。请缩短问题或点"新对话"后重试。', 413);
+  }
+  // 额度 / 余额 / 免费额度用尽
+  if (/insufficient|quota|balance|credit|payment|billing|exceeded.*(limit|quota)|neuron|free allocation|rate limit.*daily/.test(text)) {
+    return wrap('QUOTA_EXCEEDED', '账户额度已用尽或超出免费配额。请到 Cloudflare 控制台检查 Workers AI 用量，或次日再试。', 402);
+  }
+  // Token 失效 / 权限
+  if (status === 401 || status === 403 || /authentication|unauthorized|invalid.*(token|api key)|permission|not authorized|10000/.test(text)) {
+    return wrap('AUTH_FAILED', 'API Token 无效或权限不足。请到"设置"重新填写具备 Workers AI 权限的 Token。', 401);
+  }
+  // 模型不可用
+  if (/no such model|model.*not (found|exist|available)|invalid model|unsupported model|not supported/.test(text)) {
+    return wrap('MODEL_UNAVAILABLE', '该模型当前不可用或你的账户未开通，请切换到其他模型。', 400);
+  }
+  // 频率限制
+  if (status === 429 || /rate limit|too many requests/.test(text)) {
+    return wrap('RATE_LIMITED', '请求太频繁被限流了，等几秒再发一次。', 429);
+  }
+  // Account ID 错误
+  if (/account|actor|not found/.test(text) && status === 404) {
+    return wrap('BAD_ACCOUNT', 'Account ID 可能填错了，或该账户下没有 Workers AI 服务。请核对后重新保存。', 404);
+  }
+  // 上游故障
+  if (status >= 500) {
+    return wrap('UPSTREAM_ERROR', 'Cloudflare 上游服务暂时异常，请稍后重试。', 502);
+  }
+  return wrap('UPSTREAM_ERROR', '调用模型失败，请稍后重试或更换模型。', status >= 400 ? status : 502);
+}
