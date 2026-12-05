@@ -1966,6 +1966,442 @@ function copyDebate() {
   );
 }
 
+/* ============================ 模型 PK（同题对决） ============================ */
+
+const PK_MAX = 4;
+const PK_PRESETS = [
+  '用 100 字解释什么是量子纠缠',
+  '给一只猫写一首短诗，要有画面感',
+  '一句话说清：天空为什么是蓝色的',
+  '用三个比喻说明什么是递归',
+  '如果时间能倒流，你想改变哪件事',
+];
+
+const pkState = {
+  running: false,
+  abort: null,
+  session: 0,
+  cols: [],
+  timer: null,
+  prompt: '',
+  chosen: [],
+};
+
+function pkSelectable() {
+  return state.models.filter((m) => state.health?.[m.id]?.ok !== false);
+}
+
+/** 自动选：优先每个分组各挑一个，凑不够再按顺序补 */
+function pickPKModels(n) {
+  const list = pkSelectable();
+  const byGroup = new Map();
+  for (const m of list) {
+    const g = m.group || '其他';
+    if (!byGroup.has(g)) byGroup.set(g, []);
+    byGroup.get(g).push(m);
+  }
+  const picked = [];
+  for (const arr of byGroup.values()) {
+    if (picked.length >= n) break;
+    picked.push(arr[0].id);
+  }
+  for (const m of list) {
+    if (picked.length >= n) break;
+    if (!picked.includes(m.id)) picked.push(m.id);
+  }
+  return picked.slice(0, n);
+}
+
+function openPKModal() {
+  if (pkState.running) {
+    toast('PK 正在跑，先等它结束或点「停止」', 'info');
+    return;
+  }
+  if (!state.models.length) {
+    toast('还没有可用模型，先去设置里同步一下', 'info');
+    return;
+  }
+  if (!pkState.chosen?.length) pkState.chosen = pickPKModels(3);
+  renderPKPresets();
+  renderPKModels();
+  $('pkModal').classList.remove('hidden');
+  $('pkModal').classList.add('flex');
+  setTimeout(() => $('pkPrompt').focus(), 60);
+}
+
+function closePKModal() {
+  $('pkModal').classList.add('hidden');
+  $('pkModal').classList.remove('flex');
+}
+
+function renderPKPresets() {
+  const box = $('pkPresets');
+  box.innerHTML = PK_PRESETS.map(
+    (t) =>
+      `<button type="button" data-pk-preset="${escapeHtml(t)}" class="rounded-full bg-surface-soft px-2.5 py-1 text-[11px] text-ink-soft transition hover:bg-surface-mute hover:text-ink">${escapeHtml(t)}</button>`,
+  ).join('');
+  box.querySelectorAll('[data-pk-preset]').forEach((b) => {
+    b.addEventListener('click', () => {
+      $('pkPrompt').value = b.getAttribute('data-pk-preset');
+      $('pkPrompt').focus();
+    });
+  });
+}
+
+function renderPKModels() {
+  const box = $('pkModels');
+  const list = pkSelectable();
+  if (!list.length) {
+    box.innerHTML = '<span class="text-[11.5px] text-ink-mute">没有可用模型，先去设置里同步</span>';
+    updatePKFooterInfo([]);
+    return;
+  }
+  box.innerHTML = list
+    .map((m) => {
+      const on = pkState.chosen.includes(m.id);
+      const cls = on
+        ? 'bg-ink text-white'
+        : 'bg-surface-soft text-ink-soft hover:bg-surface-mute';
+      const off = state.health?.[m.id]?.ok === false;
+      return `<button type="button" data-pk-model="${escapeHtml(m.id)}" title="${escapeHtml(m.id)}"
+        class="rounded-full px-2.5 py-1 text-[11.5px] font-medium transition ${cls} ${off ? 'line-through opacity-50' : ''}">${escapeHtml(m.label)}</button>`;
+    })
+    .join('');
+  box.querySelectorAll('[data-pk-model]').forEach((b) => {
+    b.addEventListener('click', () => togglePKModel(b.getAttribute('data-pk-model')));
+  });
+  updatePKFooterInfo(pkState.chosen);
+}
+
+function togglePKModel(id) {
+  const i = pkState.chosen.indexOf(id);
+  if (i >= 0) {
+    pkState.chosen.splice(i, 1);
+  } else if (pkState.chosen.length >= PK_MAX) {
+    toast(`最多同时 ${PK_MAX} 个模型`, 'info');
+    return;
+  } else {
+    pkState.chosen.push(id);
+  }
+  renderPKModels();
+}
+
+function updatePKFooterInfo(chosen) {
+  const n = (chosen || []).length;
+  $('pkCount').textContent = `（已选 ${n} / ${PK_MAX}）`;
+  $('pkEstimate').textContent =
+    n < 2 ? '至少选 2 个模型' : `${n} 个模型同时作答 · 约 ${n * 150}-${n * 500} Neurons`;
+}
+
+async function startPK() {
+  const prompt = ($('pkPrompt').value || '').trim();
+  if (!prompt) {
+    toast('先写个题目', 'error');
+    return;
+  }
+  if (!state.configured) {
+    openSettings();
+    toast('请先完成模型服务配置', 'info');
+    return;
+  }
+  const models = pkState.chosen.slice(0, PK_MAX);
+  if (models.length < 2) {
+    toast('至少选 2 个模型才能 PK', 'error');
+    return;
+  }
+
+  closePKModal();
+  pkState.session += 1;
+  const session = pkState.session;
+  pkState.prompt = prompt;
+  pkState.running = true;
+  pkState.abort = new AbortController();
+
+  enterPKStage(prompt, models);
+  startPKTimer();
+
+  await Promise.allSettled(pkState.cols.map((col) => runPKOne(col, session)));
+  if (session !== pkState.session) return;
+
+  stopPKTimer();
+  pkState.running = false;
+  finishPK();
+}
+
+function enterPKStage(prompt, models) {
+  $('emptyState').classList.add('hidden');
+  $('chatList').classList.add('hidden');
+  $('composerBar').classList.add('hidden');
+  $('pkStage').classList.remove('hidden');
+
+  $('pkPromptText').textContent = prompt;
+  $('pkMeta').textContent = `${models.length} 个模型 · 同时作答 · 互不影响（不带上下文）`;
+
+  const board = $('pkBoard');
+  board.innerHTML = '';
+  // 按参赛数量分栏：2/4 个走两栏，3 个走三栏，窄屏一律单栏
+  const n = models.length;
+  board.className = 'grid items-stretch gap-3 grid-cols-1 ' + (n === 3 ? 'sm:grid-cols-3' : 'sm:grid-cols-2');
+
+  // PK 要比对，临时放宽内容区
+  const scroller = $('scroller');
+  scroller.classList.remove('max-w-3xl');
+  scroller.classList.add('max-w-5xl');
+
+  pkState.cols = models.map((id, i) => createPKColumn(id, i));
+  board.append(...pkState.cols.map((c) => c.el));
+
+  $('pkFooter').innerHTML = `<button id="btnPKStop" type="button"
+    class="rounded-xl bg-ink px-3.5 py-1.5 text-[12.5px] font-medium text-white transition hover:bg-ink/80">停止 PK</button>`;
+  $('btnPKStop').addEventListener('click', stopPK);
+
+  window.scrollTo({ top: 0, behavior: 'smooth' });
+}
+
+function createPKColumn(modelId, index) {
+  const info = modelInfo(modelId);
+  const el = document.createElement('div');
+  el.className = 'flex flex-col rounded-2xl bg-surface-soft/60 p-3.5 ring-1 ring-line';
+  el.innerHTML = `
+    <div class="mb-2 flex items-center gap-2">
+      <span class="grid h-6 w-6 shrink-0 place-items-center rounded-lg bg-ink text-[11px] font-semibold text-white">${String.fromCharCode(65 + index)}</span>
+      <div class="min-w-0 flex-1">
+        <div class="truncate text-[13px] font-medium leading-snug text-ink">${escapeHtml(info.label)}</div>
+        <div class="truncate text-[10.5px] leading-snug text-ink-mute">${escapeHtml(info.vendor || info.group || info.desc || '')}</div>
+      </div>
+      <span class="pk-badge shrink-0 rounded-md bg-white px-1.5 py-0.5 text-[10px] font-medium text-ink-mute ring-1 ring-line">排队中</span>
+    </div>
+    <div class="pk-reason hidden"></div>
+    <div class="pk-body md min-h-[96px] text-[13.5px] leading-[1.72] text-ink"></div>
+    <div class="pk-stat mt-2.5 border-t border-line pt-2 font-mono text-[10.5px] text-ink-mute">等待响应…</div>
+  `;
+
+  const col = {
+    id: modelId,
+    index,
+    el,
+    body: el.querySelector('.pk-body'),
+    badge: el.querySelector('.pk-badge'),
+    statEl: el.querySelector('.pk-stat'),
+    reasonBox: el.querySelector('.pk-reason'),
+    text: '',
+    reasoning: '',
+    t0: performance.now(),
+    ttft: 0,
+    totalMs: 0,
+    state: 'queued',
+    pending: false,
+    failed: null,
+  };
+
+  col.paintReasoning = function () {
+    if (!this.reasoning.trim()) return;
+    if (this.reasonBox.dataset.on !== '1') {
+      this.reasonBox.dataset.on = '1';
+      this.reasonBox.classList.remove('hidden');
+      this.reasonBox.innerHTML = `<details class="mb-2 rounded-lg bg-white/70 px-2.5 py-1.5 ring-1 ring-line">
+        <summary class="cursor-pointer select-none text-[11px] text-ink-mute">思考过程</summary>
+        <div class="pk-reason-text mt-1 max-h-40 overflow-y-auto whitespace-pre-wrap break-words font-mono text-[11px] leading-relaxed text-ink-mute"></div>
+      </details>`;
+    }
+    const box = this.reasonBox.querySelector('.pk-reason-text');
+    if (box) box.textContent = this.reasoning;
+  };
+
+  col.paint = function () {
+    this.paintReasoning();
+    if (!this.text) return;
+    this.body.innerHTML = renderMarkdown(this.text, this.state === 'run');
+  };
+
+  col.schedule = function () {
+    if (this.pending) return;
+    this.pending = true;
+    const me = this;
+    setTimeout(
+      () => {
+        me.pending = false;
+        me.paint();
+      },
+      this.text.length > 4000 ? 180 : 70,
+    );
+  };
+
+  return col;
+}
+
+async function runPKOne(col, session) {
+  const adapter = {
+    push(delta) {
+      if (!col.ttft) col.ttft = (performance.now() - col.t0) / 1000;
+      col.state = 'run';
+      col.text += delta;
+      col.schedule();
+    },
+    pushReasoning(r) {
+      col.reasoning += r;
+      col.schedule();
+    },
+    fail(err) {
+      col.failed = err;
+    },
+    setMeta() {},
+  };
+
+  const markFail = (message) => {
+    col.state = 'fail';
+    col.badge.textContent = '失败';
+    col.badge.className =
+      'pk-badge shrink-0 rounded-md bg-rose-50 px-1.5 py-0.5 text-[10px] font-medium text-rose-700 ring-1 ring-rose-200/70';
+    if (!col.text.trim()) {
+      col.text = `（${message}）`;
+      col.paint();
+    }
+    updatePKStat(col);
+  };
+
+  try {
+    const out = await runChat(
+      adapter,
+      { message: pkState.prompt, model: col.id, history: [], context_rounds: 0 },
+      pkState.abort.signal,
+    );
+    if (session !== pkState.session) return;
+
+    if (out.aborted) {
+      col.state = 'stop';
+      col.badge.textContent = '已停止';
+      col.badge.className =
+        'pk-badge shrink-0 rounded-md bg-surface-mute px-1.5 py-0.5 text-[10px] font-medium text-ink-soft';
+    } else if (out.error) {
+      markFail(out.error.message || '调用失败');
+      return;
+    } else {
+      col.state = 'done';
+      col.text = out.answer || col.text;
+      col.totalMs = performance.now() - col.t0;
+      col.badge.textContent = '完成';
+      col.badge.className =
+        'pk-badge shrink-0 rounded-md bg-emerald-50 px-1.5 py-0.5 text-[10px] font-medium text-emerald-700 ring-1 ring-emerald-200/70';
+      col.paint();
+    }
+  } catch (e) {
+    if (session !== pkState.session) return;
+    markFail(e?.message || '请求失败');
+    return;
+  }
+  updatePKStat(col);
+}
+
+function updatePKStat(col) {
+  const elapsed = (col.totalMs || performance.now() - col.t0) / 1000;
+  const chars = col.text.length;
+  const parts = [];
+  if (col.ttft) parts.push(`首字 ${col.ttft.toFixed(1)}s`);
+
+  if (col.state === 'done') {
+    parts.push(`用时 ${elapsed.toFixed(1)}s`);
+    if (chars) parts.push(`${chars} 字`);
+    if (chars && elapsed > 0.3) parts.push(`${Math.round(chars / elapsed)} 字/秒`);
+  } else if (col.state === 'run') {
+    parts.push(`计时 ${elapsed.toFixed(1)}s`);
+    parts.push(`${chars} 字`);
+  } else if (col.state === 'fail') {
+    parts.push(`失败于 ${elapsed.toFixed(1)}s`);
+  } else if (col.state === 'stop') {
+    parts.push(`停在 ${elapsed.toFixed(1)}s`);
+  } else {
+    parts.push('等待响应…');
+  }
+  col.statEl.textContent = parts.join(' · ');
+}
+
+function startPKTimer() {
+  stopPKTimer();
+  pkState.timer = setInterval(() => {
+    for (const col of pkState.cols) {
+      if (col.state === 'run' || col.state === 'queued') updatePKStat(col);
+    }
+  }, 150);
+}
+
+function stopPKTimer() {
+  if (pkState.timer) clearInterval(pkState.timer);
+  pkState.timer = null;
+}
+
+function markPKBadge(col, text, cls) {
+  const tag = document.createElement('span');
+  tag.className = `shrink-0 rounded-md px-1.5 py-0.5 text-[10px] font-medium ring-1 ${cls}`;
+  tag.textContent = text;
+  col.badge.after(tag);
+}
+
+function finishPK() {
+  const cols = pkState.cols;
+  cols.forEach(updatePKStat);
+
+  const done = cols.filter((c) => c.state === 'done' && c.text.trim());
+  if (done.length >= 2) {
+    const fastest = done.reduce((a, b) => (a.totalMs <= b.totalMs ? a : b));
+    const longest = done.reduce((a, b) => (a.text.length >= b.text.length ? a : b));
+    const shortest = done.reduce((a, b) => (a.text.length <= b.text.length ? a : b));
+
+    markPKBadge(fastest, '最快', 'bg-amber-50 text-amber-700 ring-amber-200/70');
+    if (longest !== fastest) markPKBadge(longest, '最长', 'bg-surface-mute text-ink-soft ring-line');
+    if (shortest !== fastest && shortest !== longest) {
+      markPKBadge(shortest, '最简', 'bg-surface-mute text-ink-soft ring-line');
+    }
+    $('pkMeta').textContent = `最快：${modelInfo(fastest.id).label}（${(fastest.totalMs / 1000).toFixed(1)}s）· 字数最多：${modelInfo(longest.id).label}（${longest.text.length} 字）`;
+  } else if (!done.length) {
+    $('pkMeta').textContent = '这一轮没有拿到有效回答，换个模型再试一次';
+  }
+
+  $('pkFooter').innerHTML = `
+    <button id="btnPKAgain" type="button" class="rounded-xl bg-ink px-3.5 py-1.5 text-[12.5px] font-medium text-white transition hover:bg-ink/80">再来一题</button>
+    <button id="btnPKCopy" type="button" class="rounded-xl bg-surface-mute px-3 py-1.5 text-[12.5px] font-medium text-ink transition hover:bg-line">复制全部</button>
+    <button id="btnPKExit" type="button" class="rounded-xl px-3 py-1.5 text-[12.5px] font-medium text-ink-soft transition hover:bg-surface-mute">回到对话</button>`;
+  $('btnPKAgain').addEventListener('click', () => {
+    exitPK();
+    openPKModal();
+  });
+  $('btnPKCopy').addEventListener('click', copyPKAll);
+  $('btnPKExit').addEventListener('click', exitPK);
+}
+
+function copyPKAll() {
+  const lines = [`# 模型 PK · ${pkState.prompt}`, ''];
+  for (const c of pkState.cols) {
+    const t = c.text.trim();
+    lines.push(`## ${modelInfo(c.id).label}`, t || '（无内容）', '');
+  }
+  const text = lines.join('\n');
+  navigator.clipboard?.writeText(text).then(
+    () => toast('已复制全部回答', 'ok'),
+    () => toast('复制失败，请手动选择文本', 'error'),
+  );
+}
+
+function stopPK() {
+  pkState.abort?.abort();
+  pkState.running = false;
+  stopPKTimer();
+}
+
+function exitPK() {
+  stopPK();
+  pkState.session += 1;
+  $('pkStage').classList.add('hidden');
+  $('pkBoard').innerHTML = '';
+  $('pkFooter').innerHTML = '';
+  const scroller = $('scroller');
+  scroller.classList.remove('max-w-5xl');
+  scroller.classList.add('max-w-3xl');
+  $('chatList').classList.remove('hidden');
+  $('composerBar').classList.remove('hidden');
+  restoreEmpty();
+}
+
 async function bootstrap() {
   renderSuggestions();
   loadHistory();
@@ -2041,8 +2477,30 @@ async function bootstrap() {
       startDebate();
     }
   });
+  // 模型 PK
+  $('btnPK').addEventListener('click', openPKModal);
+  $('btnPKHint').addEventListener('click', openPKModal);
+  $('btnPKClose').addEventListener('click', closePKModal);
+  $('btnPKCancel').addEventListener('click', closePKModal);
+  $('btnPKStart').addEventListener('click', startPK);
+  $('btnPKAuto').addEventListener('click', () => {
+    pkState.chosen = pickPKModels(3);
+    renderPKModels();
+  });
+  $('pkModal').addEventListener('click', (e) => {
+    if (e.target === $('pkModal')) closePKModal();
+  });
+  $('pkPrompt').addEventListener('keydown', (e) => {
+    if (e.key === 'Enter' && (e.ctrlKey || e.metaKey)) {
+      e.preventDefault();
+      startPK();
+    }
+  });
+
   document.addEventListener('keydown', (e) => {
-    if (e.key === 'Escape' && !$('debateModal').classList.contains('hidden')) closeDebateModal();
+    if (e.key !== 'Escape') return;
+    if (!$('pkModal').classList.contains('hidden')) closePKModal();
+    else if (!$('debateModal').classList.contains('hidden')) closeDebateModal();
   });
 
   $('btnEye').addEventListener('click', () => {
@@ -2052,6 +2510,7 @@ async function bootstrap() {
 
   $('btnClear').addEventListener('click', () => {
     if (debateState.active) exitDebate();
+    if (!$('pkStage').classList.contains('hidden')) exitPK();
     if (state.streaming) stopStreaming();
     state.session += 1;
     state.history = [];

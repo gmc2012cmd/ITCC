@@ -111,6 +111,14 @@
           <span class="hidden sm:inline">辩论</span>
         </button>
 
+        <button id="btnPK" title="模型 PK · 同题对决"
+          class="flex h-9 items-center gap-1.5 rounded-lg px-2.5 text-[13px] font-medium text-ink-soft transition hover:bg-surface-mute hover:text-ink">
+          <svg class="h-[17px] w-[17px]" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round">
+            <path d="M13 2 4.5 13.5H11l-1 8.5L19.5 10.5H13l1-8.5Z"/>
+          </svg>
+          <span class="hidden sm:inline">PK</span>
+        </button>
+
         <button id="btnClear" title="新对话"
           class="flex h-9 items-center gap-1.5 rounded-lg px-2.5 text-[13px] font-medium text-ink-soft transition hover:bg-surface-mute hover:text-ink">
           <svg class="h-[17px] w-[17px]" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round">
@@ -157,6 +165,13 @@
         </svg>
         让两个模型就一个辩题吵一架
       </button>
+      <button id="btnPKHint" type="button"
+        class="mt-2 inline-flex items-center gap-1.5 rounded-full bg-surface-soft px-3 py-1.5 text-[12px] font-medium text-ink-soft transition hover:bg-surface-mute hover:text-ink">
+        <svg class="h-3.5 w-3.5" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
+          <path d="M13 2 4.5 13.5H11l-1 8.5L19.5 10.5H13l1-8.5Z"/>
+        </svg>
+        让多个模型同题 PK 一把
+      </button>
     </div>
     <div id="chatList"></div>
 
@@ -173,6 +188,21 @@
       </div>
       <div id="debateRoundsBox" class="space-y-6"></div>
       <div id="debateFooter" class="mt-5 flex flex-wrap items-center gap-2"></div>
+    </section>
+
+    <!-- ───────────── 模型 PK 舞台 ───────────── -->
+    <section id="pkStage" class="hidden">
+      <div class="mb-4 rounded-2xl bg-surface-soft px-4 py-3.5">
+        <div class="flex items-start gap-2.5">
+          <span class="mt-0.5 shrink-0 rounded-md bg-ink px-1.5 py-0.5 text-[10.5px] font-semibold text-white">PK</span>
+          <div class="min-w-0 flex-1">
+            <div id="pkPromptText" class="text-[14.5px] font-medium leading-relaxed text-ink"></div>
+            <div id="pkMeta" class="mt-1 text-[11.5px] leading-relaxed text-ink-mute"></div>
+          </div>
+        </div>
+      </div>
+      <div id="pkBoard" class="grid items-start gap-3"></div>
+      <div id="pkFooter" class="mt-5 flex flex-wrap items-center gap-2"></div>
     </section>
   </main>
 
@@ -328,6 +358,53 @@
       <p class="mt-2.5 text-center text-[11px] text-ink-mute">Token 只写入 D1，接口返回时一律打码</p>
     </div>
   </aside>
+
+  <!-- ───────────── 模型 PK 弹窗 ───────────── -->
+  <div id="pkModal" class="fixed inset-0 z-[55] hidden items-center justify-center bg-black/30 p-4 backdrop-blur-[2px]">
+    <div class="flex max-h-[88vh] w-full max-w-xl flex-col overflow-hidden rounded-2xl bg-surface shadow-pop">
+      <div class="flex items-start justify-between gap-3 border-b border-line px-5 py-4">
+        <div class="min-w-0">
+          <h2 class="text-[15px] font-semibold tracking-tight text-ink">模型 PK · 同题对决</h2>
+          <p class="mt-0.5 text-[11.5px] text-ink-mute">同一道题同时丢给多个模型，并排看谁快、谁写得长、谁更对味</p>
+        </div>
+        <button id="btnPKClose" class="grid h-8 w-8 shrink-0 place-items-center rounded-lg text-ink-soft transition hover:bg-surface-mute">
+          <svg class="h-4 w-4" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round"><path d="M18 6 6 18M6 6l12 12"/></svg>
+        </button>
+      </div>
+
+      <div class="min-h-0 flex-1 space-y-4 overflow-y-auto px-5 py-4">
+        <div>
+          <label for="pkPrompt" class="mb-1.5 block text-[12.5px] font-medium text-ink">题目</label>
+          <textarea id="pkPrompt" rows="3" maxlength="400"
+            placeholder="例如：用 100 字解释什么是量子纠缠"
+            class="w-full resize-none rounded-xl bg-surface-soft px-3.5 py-2.5 text-[13.5px] leading-relaxed text-ink outline-none transition placeholder:text-ink-mute focus:bg-surface focus:ring-2 focus:ring-ink/20"></textarea>
+          <div id="pkPresets" class="mt-2 flex flex-wrap gap-1.5"></div>
+        </div>
+
+        <div>
+          <div class="mb-1.5 flex items-center justify-between gap-2">
+            <span class="text-[12.5px] font-medium text-ink">参赛模型<span id="pkCount" class="text-ink-mute"></span></span>
+            <button type="button" id="btnPKAuto"
+              class="rounded-lg bg-surface-mute px-2 py-1 text-[11px] font-medium text-ink transition hover:bg-line">自动选 3 个</button>
+          </div>
+          <div id="pkModels" class="flex max-h-[164px] flex-wrap gap-1.5 overflow-y-auto"></div>
+          <p class="mt-2 text-[11px] leading-relaxed text-ink-mute">
+            点一下加入、再点一下取消；每题独立请求，不带上下文，选得越多消耗越多。
+          </p>
+        </div>
+      </div>
+
+      <div class="flex items-center justify-between gap-3 border-t border-line px-5 py-3.5">
+        <span id="pkEstimate" class="min-w-0 truncate text-[11px] text-ink-mute"></span>
+        <div class="flex shrink-0 items-center gap-2">
+          <button id="btnPKCancel" type="button"
+            class="rounded-xl px-3 py-1.5 text-[12.5px] font-medium text-ink-soft transition hover:bg-surface-mute">取消</button>
+          <button id="btnPKStart" type="button"
+            class="rounded-xl bg-ink px-3.5 py-1.5 text-[12.5px] font-medium text-white transition hover:bg-ink/80 disabled:cursor-not-allowed disabled:opacity-50">开始 PK</button>
+        </div>
+      </div>
+    </div>
+  </div>
 
   <!-- ───────────── 辩论设置弹窗 ───────────── -->
   <div id="debateModal" class="fixed inset-0 z-[55] hidden items-center justify-center bg-black/30 p-4 backdrop-blur-[2px]">
