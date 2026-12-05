@@ -1,7 +1,7 @@
 @echo off
-chcp 65001 >nul
+chcp 936 >nul
 setlocal enabledelayedexpansion
-title ä¸€é”®ä¿å­˜å¹¶éƒ¨ç½²ä¸Šçº¿
+title Ò»¼ü±£´æ²¢²¿ÊðÉÏÏß
 cd /d "%~dp0"
 
 set "PUSH_STATE=0"
@@ -10,22 +10,22 @@ set "PROXY_URL="
 set "NET_OK=0"
 
 echo ====================================================
-echo   ä¿å­˜ä»£ç   -^>  åŒæ­¥ GitHub  -^>  éƒ¨ç½² Cloudflare
+echo   ±£´æ´úÂë  -^>  Í¬²½ GitHub  -^>  ²¿Êð Cloudflare
 echo ====================================================
 echo.
 
 where git >nul 2>nul
 if errorlevel 1 (
-    echo [é”™è¯¯] æ²¡æ‰¾åˆ° gitï¼Œè¯·å…ˆå®‰è£… Git for Windowsã€‚
+    echo [´íÎó] Ã»ÕÒµ½ git£¬ÇëÏÈ°²×° Git for Windows¡£
     goto :finish
 )
 where npx >nul 2>nul
 if errorlevel 1 (
-    echo [é”™è¯¯] æ²¡æ‰¾åˆ° npxï¼Œè¯·å…ˆå®‰è£… Node.jsã€‚
+    echo [´íÎó] Ã»ÕÒµ½ npx£¬ÇëÏÈ°²×° Node.js¡£
     goto :finish
 )
 
-rem ---------------- 1. ç”Ÿæˆ .gitignore ----------------
+rem ---------------- 1. Éú³É .gitignore ----------------
 (
 echo node_modules/
 echo .workbuddy/
@@ -33,89 +33,96 @@ echo .wrangler/
 echo .DS_Store
 ) > .gitignore
 
-rem ---------------- 2. ä»“åº“åˆå§‹åŒ– ----------------
+rem ---------------- 2. ²Ö¿â³õÊ¼»¯ ----------------
 if not exist ".git" (
     git init >nul 2>nul
     git checkout -b main >nul 2>nul
-    echo [git] é¦–æ¬¡åˆå§‹åŒ–ä»“åº“å®Œæˆ
+    echo [git] Ê×´Î³õÊ¼»¯²Ö¿âÍê³É
 )
 git remote get-url origin >nul 2>nul
 if errorlevel 1 (
     git remote add origin https://github.com/gmc2012cmd/ITCC.git
-    echo [git] å·²æ·»åŠ è¿œç¨‹ä»“åº“åœ°å€
+    echo [git] ÒÑÌí¼ÓÔ¶³Ì²Ö¿âµØÖ·
 )
 
-rem ---------------- 3. æœ¬åœ°æäº¤ ----------------
-echo [1/3] ä¿å­˜æœ¬åœ°æ”¹åŠ¨...
+rem ---------------- 3. ±¾µØÌá½» ----------------
+echo [1/3] ±£´æ±¾µØ¸Ä¶¯...
 git add -A
 git diff --cached --quiet
 if errorlevel 1 (
-    git commit -m "æ›´æ–°: ä»£ç å˜åŠ¨è‡ªåŠ¨ä¿å­˜" >nul 2>nul
+    git commit -m "¸üÐÂ: ´úÂë±ä¶¯×Ô¶¯±£´æ" >nul 2>nul
     if errorlevel 1 (
-        echo       æäº¤å¤±è´¥ï¼Œå¯å¿½ç•¥ï¼Œç»§ç»­éƒ¨ç½²
+        echo       Ìá½»Ê§°Ü£¬¿ÉºöÂÔ£¬¼ÌÐø²¿Êð
     ) else (
-        echo       å·²æäº¤æœ¬æ¬¡æ”¹åŠ¨
+        echo       ÒÑÌá½»±¾´Î¸Ä¶¯
     )
 ) else (
-    echo       æ²¡æœ‰æ–°æ”¹åŠ¨ï¼Œè·³è¿‡æäº¤
+    echo       Ã»ÓÐÐÂ¸Ä¶¯£¬Ìø¹ýÌá½»
 )
 
-rem ---------------- 4. åŒæ­¥ GitHub ----------------
+rem ---------------- 4. Í¬²½ GitHub ----------------
 echo.
-echo [2/3] åŒæ­¥åˆ° GitHub...
+echo [2/3] Í¬²½µ½ GitHub...
 
 call :probe_proxy
 if not "%PROXY_URL%"=="" (
     set "HTTP_PROXY=%PROXY_URL%"
     set "HTTPS_PROXY=%PROXY_URL%"
-    echo       æ£€æµ‹åˆ°æœ¬åœ°ä»£ç† %PROXY_URL%ï¼Œæœ¬æ¬¡ä¸´æ—¶å¯ç”¨
+    echo       ¼ì²âµ½±¾µØ´úÀí %PROXY_URL%£¬±¾´ÎÁÙÊ±ÆôÓÃ
 )
 
 if "%PROXY_URL%"=="" call :check_net
 
 if "%NET_OK%"=="0" if "%PROXY_URL%"=="" (
-    echo       [è·³è¿‡] è¿žä¸ä¸Š github.comï¼Œæœ¬æ¬¡ä¸åšåŒæ­¥ï¼Œæœ¬åœ°æ”¹åŠ¨ä¸ä¼šä¸¢
-    echo              å¼€å¯ä»£ç† / VPN åŽé‡è·‘æœ¬è„šæœ¬å³å¯è‡ªåŠ¨æ¢å¤åŒæ­¥
+    echo       [Ìø¹ý] Á¬²»ÉÏ github.com£¬±¾´Î²»×öÍ¬²½£¬±¾µØ¸Ä¶¯²»»á¶ª
+    echo              ¿ªÆô´úÀí»ò VPN ºóÖØÅÜ±¾½Å±¾£¬»á×Ô¶¯»Ö¸´Í¬²½
     set "PUSH_STATE=2"
 )
 
 if "%PUSH_STATE%"=="0" (
     git push -u origin main > "%TEMP%\aitcc_push.log" 2>&1
     if errorlevel 1 (
-        echo       [å¤±è´¥] GitHub åŒæ­¥æ²¡æˆåŠŸï¼š
+        echo       [Ê§°Ü] GitHub Í¬²½Ã»³É¹¦
         type "%TEMP%\aitcc_push.log"
         echo.
         call :explain_push_fail
     ) else (
-        echo       [æˆåŠŸ] ä»£ç å·²åŒæ­¥åˆ° GitHub
+        echo       [³É¹¦] ´úÂëÒÑÍ¬²½µ½ GitHub
         set "PUSH_STATE=1"
     )
 )
 
-rem ---------------- 5. éƒ¨ç½²åˆ° Cloudflare ----------------
+rem ---------------- 5. ²¿Êðµ½ Cloudflare ----------------
 echo.
-echo [3/3] éƒ¨ç½²åˆ° Cloudflare...
+echo [3/3] ²¿Êðµ½ Cloudflare...
 call npx wrangler deploy
 if errorlevel 1 (
     echo.
-    echo       [å¤±è´¥] éƒ¨ç½²æ²¡å®Œæˆï¼Œè¯·æŸ¥çœ‹ä¸Šé¢çš„æŠ¥é”™
+    echo       [Ê§°Ü] ²¿ÊðÃ»Íê³É£¬Çë²é¿´ÉÏÃæµÄ±¨´í
 ) else (
     set "DEPLOY_OK=1"
     echo.
-    echo       [æˆåŠŸ] å·²å‘å¸ƒåˆ°çº¿ä¸Š
+    echo       [³É¹¦] ÒÑ·¢²¼µ½ÏßÉÏ
 )
 
-rem ---------------- 6. æ±‡æ€» ----------------
+rem ---------------- 6. »ã×Ü ----------------
 echo.
 echo ====================================================
 if "%DEPLOY_OK%"=="1" (
-    echo   çº¿ä¸Šç½‘ç«™ : https://home.itcc.dpdns.org
+    echo   ÏßÉÏÍøÕ¾ : https://home.itcc.dpdns.org
 ) else (
-    echo   çº¿ä¸Šç½‘ç«™ : éƒ¨ç½²æœªå®Œæˆ
+    echo   ÏßÉÏÍøÕ¾ : ²¿ÊðÎ´Íê³É
 )
-if "%PUSH_STATE%"=="1" echo   GitHub   : å·²åŒæ­¥
-if "%PUSH_STATE%"=="2" echo   GitHub   : å·²è·³è¿‡, ç½‘ç»œä¸é€š, æ”¹åŠ¨å·²å­˜åœ¨æœ¬åœ°
-if "%PUSH_STATE%"=="0" echo   GitHub   : åŒæ­¥å¤±è´¥, æ”¹åŠ¨å·²å­˜åœ¨æœ¬åœ°
+
+if "%PUSH_STATE%"=="1" (
+    echo   GitHub   : ÒÑÍ¬²½
+)
+if "%PUSH_STATE%"=="2" (
+    echo   GitHub   : ÒÑÌø¹ý£¬ÍøÂç²»Í¨£¬¸Ä¶¯ÒÑ±£´æÔÚ±¾µØ
+)
+if "%PUSH_STATE%"=="0" (
+    echo   GitHub   : Í¬²½Ê§°Ü£¬¸Ä¶¯ÒÑ±£´æÔÚ±¾µØ
+)
 echo ====================================================
 
 :finish
@@ -125,7 +132,7 @@ endlocal
 exit /b
 
 
-rem ================== å­ç¨‹åº ==================
+rem ================== ×Ó³ÌÐò ==================
 
 :probe_proxy
 set "NS_TMP=%TEMP%\aitcc_netstat.txt"
@@ -146,18 +153,18 @@ goto :eof
 :explain_push_fail
 findstr /I /C:"Authentication failed" /C:"could not read Username" /C:"Permission denied" /C:"403" "%TEMP%\aitcc_push.log" >nul 2>nul
 if not errorlevel 1 (
-    echo       ^> åŽŸå› : GitHub è®¤è¯å¤±è´¥, ä»¤ç‰Œå¯èƒ½å·²è¿‡æœŸ, é‡æ–°ç™»å½•åŽå†è¯•
+    echo       ^> Ô­Òò: GitHub ÈÏÖ¤Ê§°Ü£¬ÁîÅÆ¿ÉÄÜÒÑ¹ýÆÚ£¬ÖØÐÂµÇÂ¼ºóÔÙÊÔ
     goto :eof
 )
 findstr /I /C:"rejected" /C:"non-fast-forward" /C:"fetch first" "%TEMP%\aitcc_push.log" >nul 2>nul
 if not errorlevel 1 (
-    echo       ^> åŽŸå› : è¿œç«¯æœ‰æ–°çš„æäº¤, æœ¬åœ°è½åŽ, è¯·å…ˆè¿è¡Œ  git pull --rebase
+    echo       ^> Ô­Òò: Ô¶¶ËÓÐÐÂµÄÌá½»£¬±¾µØÂäºó£¬ÇëÏÈÔËÐÐ git pull --rebase
     goto :eof
 )
 findstr /I /C:"Could not connect" /C:"Failed to connect" /C:"handshake" /C:"resolve host" /C:"Connection was reset" /C:"timed out" "%TEMP%\aitcc_push.log" >nul 2>nul
 if not errorlevel 1 (
-    echo       ^> åŽŸå› : ç½‘ç»œè¿žä¸ä¸Š GitHub, å¼€å¯ä»£ç† / VPN åŽé‡è·‘æœ¬è„šæœ¬
+    echo       ^> Ô­Òò: ÍøÂçÁ¬²»ÉÏ GitHub£¬¿ªÆô´úÀí»ò VPN ºóÖØÅÜ±¾½Å±¾
     goto :eof
 )
-echo       ^> åŽŸå› æœªçŸ¥, è¯·æŠŠä¸Šé¢çš„æŠ¥é”™å‘ç»™å¼€å‘è€…
+echo       ^> Ô­ÒòÎ´Öª£¬Çë°ÑÉÏÃæµÄ±¨´í·¢¸ø¿ª·¢Õß
 goto :eof
