@@ -472,112 +472,44 @@ let usageAt = 0;
 const fmtNum = (n) => Number(n || 0).toLocaleString('zh-CN', { maximumFractionDigits: 1 });
 const shortModel = (id) => String(id || '').replace(/^@cf\//, '');
 
-/* Cloudflare 官方 Neurons 单价（每百万 token），取自 Workers AI Pricing 页。
-   服务端 /api/models 会下发同一份数据，这里只是兜底。 */
-const NEURON_RATES = {
-  '@cf/meta/llama-3.1-8b-instruct': { in: 25608, out: 75147 },
-  '@cf/meta/llama-3.3-70b-instruct-fp8-fast': { in: 26668, out: 204805 },
-  '@cf/openai/gpt-oss-20b': { in: 18182, out: 27273 },
-};
-const FALLBACK_RATE = { in: 30000, out: 60000 }; // 未知模型按偏高档估，宁可高估
-const LS_USAGE = 'cfchat.usage.v1';
-
-/** 免费额度按 UTC 日重置，本机记账也必须按 UTC 切日 */
-const utcDay = () => new Date().toISOString().slice(0, 10);
-
-function rateOf(model) {
-  const hit = state.models.find((m) => m?.id === model)?.rate;
-  if (hit?.in && hit?.out) return hit;
-  return NEURON_RATES[model] || FALLBACK_RATE;
-}
-
-function blankLocal() {
-  return { day: utcDay(), neurons: 0, prompt: 0, completion: 0, calls: 0, models: {} };
-}
-
-function readLocalUsage() {
-  try {
-    const o = JSON.parse(localStorage.getItem(LS_USAGE) || 'null');
-    if (o && o.day === utcDay()) return { ...blankLocal(), ...o, models: o.models || {} };
-  } catch {}
-  return blankLocal();
-}
-
 /**
- * 记一笔本机用量：Neurons = 输入 token × 输入单价 + 输出 token × 输出单价。
- * 这是"实时本机账"——Analytics 有 5~15 分钟延迟，而且需要额外权限，
- * 没有它时全靠这份账把百分比撑起来。
- */
-function recordLocalUsage(model, usage) {
-  const p = Number(usage?.prompt_tokens) || 0;
-  const c = Number(usage?.completion_tokens) || 0;
-  if (!p && !c) return null;
-  const r = rateOf(model);
-  const n = (p / 1e6) * r.in + (c / 1e6) * r.out;
-  const s = readLocalUsage();
-  s.neurons += n;
-  s.prompt += p;
-  s.completion += c;
-  s.calls += 1;
-  const m = (s.models[model] = s.models[model] || { neurons: 0, calls: 0 });
-  m.neurons += n;
-  m.calls += 1;
-  try {
-    localStorage.setItem(LS_USAGE, JSON.stringify(s));
-  } catch {}
-  return s;
-}
-
-/**
- * 合并两个数据源，得到一个可直接渲染的视图。
- *   - 服务端（GraphQL Analytics）：账号级权威值，但有 5~15 分钟延迟
- *   - 本机记账：实时、精确到每次回复，但只覆盖这个浏览器
- * 取较大值，Analytics 还没同步的那部分由本机补上，避免"刚聊完却一点没动"。
+ * 纯云端视图：只反映 /api/usage 返回的账号级真实数据，不做任何本机估算或补正。
+ * 查不到就如实返回 ok:false，由界面展示原因，绝不编一个百分比。
  */
 function usageView() {
   const u = state.usage;
-  const local = readLocalUsage();
   const limit = Number(u?.limit || state.neuronLimit || 10000) || 10000;
-  const exact = u?.ok === true;
-  const serverUsed = exact ? Number(u.used) || 0 : 0;
-  const used = Math.max(serverUsed, local.neurons);
+  const r1 = (x) => Math.round(x * 10) / 10;
 
-  if (!exact && local.calls === 0) {
+  if (!u || u.ok !== true) {
     return {
       ok: false,
       limit,
-      local,
-      error: u?.error || { code: 'NO_DATA', message: '还没有用量数据，聊一句就有了。' },
+      error: u?.error || { code: 'NO_DATA', message: '还没有云端用量数据，点开可手动刷新。' },
     };
   }
 
-  const r1 = (x) => Math.round(x * 10) / 10;
+  const used = r1(Number(u.used) || 0);
   const pctUsed = limit > 0 ? Math.min(999, (used / limit) * 100) : 0;
-  const models = exact && u.models?.length
-    ? u.models.map((m) => ({ model: m.model, neurons: m.neurons }))
-    : Object.entries(local.models)
-        .map(([model, v]) => ({ model, neurons: r1(v.neurons) }))
-        .sort((a, b) => b.neurons - a.neurons)
-        .slice(0, 3);
+  const percentLeft = Math.max(0, r1(100 - pctUsed));
 
   return {
     ok: true,
-    source: exact ? 'server' : 'local',
-    // 有本机补正、或干脆没有服务端数据，就标「估算」
-    estimated: !exact || local.neurons > serverUsed + 0.5,
-    used: r1(used),
-    serverUsed: r1(serverUsed),
-    localUsed: r1(local.neurons),
+    source: 'server',
+    estimated: false,
+    used,
     limit,
     remaining: Math.max(0, r1(limit - used)),
     percent_used: r1(pctUsed),
-    percent_left: Math.max(0, r1(100 - pctUsed)),
-    calls: exact ? u.calls : local.calls,
-    day: u?.day || utcDay(),
-    reset_hint: u?.reset_hint || '每日 UTC 00:00 重置（北京时间 08:00）',
-    delay_hint: u?.delay_hint || 'Analytics 有 5~15 分钟延迟，本机会实时补上',
-    models,
-    error: u?.ok === false ? u.error : null,
+    percent_left: percentLeft,
+    calls: u.calls,
+    day: u.day,
+    reset_hint: u.reset_hint,
+    delay_hint: u.delay_hint,
+    models: (u.models || []).map((m) => ({ model: m.model, neurons: m.neurons, calls: m.calls })),
+    fetched_at: u.fetched_at,
+    over_quota: u.over_quota,
+    error: null,
   };
 }
 
@@ -589,8 +521,8 @@ function quotaColor(left, ok) {
 function renderUsage() {
   const v = usageView();
 
-  // 还没配置时这条没意义，藏起来（别和"未配置"提示条重复）
-  $('quotaBar').classList.toggle('hidden', !state.configured);
+  // 未配置时额度胶囊没意义，藏起来（和"未配置"提示条职责分开）
+  $('quotaBtn').classList.toggle('hidden', !state.configured);
 
   const left = v.ok ? Math.max(0, Math.min(100, v.percent_left)) : 0;
   const color = quotaColor(left, v.ok);
@@ -599,22 +531,11 @@ function renderUsage() {
   ring.setAttribute('stroke-dashoffset', String(RING_C * (1 - left / 100)));
   ring.setAttribute('stroke', color);
 
-  // 已经用过一点就别显示「剩余 100%」，否则看起来像完全没扣额度
   const shown = !v.ok ? null : left >= 100 ? 100 : Math.min(99, Math.round(left));
-  $('quotaText').textContent = !v.ok ? '额度未知' : left <= 0 ? '已用尽' : `剩余 ${shown}%`;
+  $('quotaText').textContent = !v.ok ? '额度 --' : left <= 0 ? '已用尽' : `剩余 ${shown}%`;
   $('quotaBtn').title = v.ok
-    ? `今日已用 ${fmtNum(v.used)} / ${fmtNum(v.limit)} Neurons · 剩余 ${left}%`
+    ? `今日已用 ${fmtNum(v.used)} / ${fmtNum(v.limit)} Neurons · 剩余 ${left}%（云端数据）`
     : v.error?.message || '额度未知，点开看原因';
-
-  const tag = $('quotaTag');
-  tag.textContent = v.source === 'local' ? '本机估算' : '估算';
-  tag.classList.toggle('hidden', !v.ok || !v.estimated);
-
-  const fill = $('quotaFill');
-  const pct = v.ok ? Math.min(100, v.percent_used) : 0;
-  // 用了一点点但比例极低时留 2%，否则看着像根本没扣
-  fill.style.width = `${pct > 0 && pct < 2 ? 2 : pct}%`;
-  fill.style.background = color;
 
   if (!$('quotaPanel').classList.contains('hidden')) renderQuotaPanel(v);
 }
@@ -624,7 +545,7 @@ function openQuotaPanel() {
   $('quotaBtn').setAttribute('aria-expanded', 'true');
   $('quotaChev').classList.add('rotate-180');
   renderQuotaPanel();
-  loadUsage(true); // 展开时拉一次最新的，服务端值优先
+  loadUsage(true); // 展开时拉一次最新云端数据
 }
 
 function closeQuotaPanel() {
@@ -646,12 +567,12 @@ function renderQuotaPanel(v = usageView()) {
   if (!v.ok) {
     const e = v.error || {};
     panel.innerHTML = `
-      <div class="rounded-xl border border-slate-200 bg-white p-3.5 text-[11.5px] shadow-sm">
-        ${head('<span class="text-[10.5px] text-ink-mute">UTC</span>')}
+      <div class="rounded-xl border border-slate-200 bg-white p-3.5 text-[11.5px] shadow-pop">
+        ${head('<span class="text-[10.5px] text-ink-mute">云端</span>')}
         <div class="mt-2 rounded-lg border border-amber-200 bg-amber-50 px-2.5 py-2 leading-relaxed text-amber-800">${escapeHtml(e.message || '查不到用量')}</div>
         <p class="mt-2 text-[10.5px] leading-relaxed text-ink-mute">
-          账号级用量来自 Cloudflare GraphQL Analytics，Token 需要勾选
-          <span class="font-mono">Account Analytics: Read</span>。没有这个权限也能看：每次回复的 token 会按官方单价折算，聊一句这里就有数。
+          额度来自 Cloudflare GraphQL Analytics 的账号级真实用量。查不到通常是 Token 少了
+          <span class="font-mono">Account Analytics: Read</span> 权限，或 Account ID 填错。
         </p>
         ${e.detail ? `<details class="mt-1.5"><summary class="cursor-pointer select-none text-[10.5px] text-ink-mute">查看详情</summary><div class="mt-1 break-all rounded-md bg-slate-50 p-2 font-mono text-[10px] leading-relaxed text-ink-mute">${escapeHtml(String(e.detail).slice(0, 300))}</div></details>` : ''}
         <div class="mt-2.5 flex items-center justify-between border-t border-slate-100 pt-2">
@@ -671,15 +592,8 @@ function renderQuotaPanel(v = usageView()) {
     )
     .join('');
 
-  const note =
-    v.source === 'local'
-      ? `本机记账：只统计这个浏览器（${fmtNum(v.localUsed)} Neurons）。给 Token 加上 <span class="font-mono">Account Analytics: Read</span> 可拿到账号级准确值。`
-      : v.estimated
-        ? `服务端已同步 ${fmtNum(v.serverUsed)}，本机另有 ${fmtNum(v.localUsed)} 待同步（Analytics 延迟 5~15 分钟）。`
-        : '免费额度参考值：Paid 计划超额会继续计费，百分比停在 0。';
-
   panel.innerHTML = `
-    <div class="rounded-xl border border-slate-200 bg-white p-3.5 text-[11.5px] shadow-sm">
+    <div class="rounded-xl border border-slate-200 bg-white p-3.5 text-[11.5px] shadow-pop">
       ${head(`<span class="text-[10.5px] text-ink-mute">${escapeHtml(v.day || '')} · UTC</span>`)}
       <div class="mt-2 flex items-baseline gap-1">
         <span class="text-[19px] font-semibold leading-none tabular-nums" style="color:${color}">${left}%</span>
@@ -694,10 +608,10 @@ function renderQuotaPanel(v = usageView()) {
         <div>${escapeHtml(v.delay_hint)}</div>
       </div>
       ${models ? `<div class="mt-2 border-t border-slate-100 pt-2 text-[10.5px] text-ink-mute"><div class="mb-1 font-medium text-ink-soft">消耗最多的模型</div><div class="space-y-1">${models}</div></div>` : ''}
-      <p class="mt-2 border-t border-slate-100 pt-2 text-[10px] leading-relaxed text-ink-mute">${note}</p>
+      <p class="mt-2 border-t border-slate-100 pt-2 text-[10px] leading-relaxed text-ink-mute">以上为账号级真实用量，非估算。Paid 计划超额会继续计费，百分比停在 0。</p>
       <div class="mt-2 flex items-center justify-between">
-        <button data-open-settings class="rounded-md px-1.5 py-0.5 text-[11px] text-brand-700 transition hover:bg-brand-50">配置 Token</button>
         <button data-refresh-usage class="rounded-md px-1.5 py-0.5 text-[11px] text-brand-700 transition hover:bg-brand-50">刷新</button>
+        <span class="text-[10px] text-ink-mute">${escapeHtml(v.fetched_at ? '更新于 ' + new Date(v.fetched_at).toLocaleTimeString('zh-CN') : '')}</span>
       </div>
     </div>`;
 }
@@ -947,11 +861,8 @@ async function send(rawText) {
     bubble.finish(out.aborted ? '\n\n_(已手动停止)_' : '', { truncated });
     renderNotes(bubble, out);
 
-    // 本机记账：Analytics 要等 5~15 分钟，这里让顶部额度条立刻动起来
-    if (out.usage) {
-      recordLocalUsage(state.model, out.usage);
-      renderUsage();
-    }
+    // 聊完顺手刷新云端额度（内部有 60s 节流，不会连点刷爆）
+    if (out.usage) loadUsage();
 
     if (session !== state.session) return; // 用户已经点了"新对话"，丢弃本次结果
 
@@ -1019,11 +930,8 @@ async function continueGeneration(bubble) {
     bubble.finish(out.aborted ? '\n\n_(已手动停止)_' : '', { truncated });
     renderNotes(bubble, out);
 
-    // 本机记账：Analytics 要等 5~15 分钟，这里让顶部额度条立刻动起来
-    if (out.usage) {
-      recordLocalUsage(state.model, out.usage);
-      renderUsage();
-    }
+    // 聊完顺手刷新云端额度（内部有 60s 节流，不会连点刷爆）
+    if (out.usage) loadUsage();
 
     if (session !== state.session) return;
 

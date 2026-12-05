@@ -198,10 +198,10 @@ console.log('\n[1] 模型列表 / 静态资源');
   const s = await call('/some-page');
   check('非 /api 走静态资源', (await s.text()) === 'static');
 
-  // 额度：前端拿不到 Analytics 时要靠 limit + 单价自己估算
+  // 额度：下发每日上限供界面展示；用量本身只以云端 Analytics 为准
   check('下发 neuron_daily_limit', j.neuron_daily_limit === 10000, j.neuron_daily_limit);
   check(
-    '每个模型带 Neurons 单价',
+    '每个模型仍带 Neurons 单价字段（供外部客户端参考）',
     j.models.every((m) => m.rate && m.rate.in > 0 && m.rate.out > 0),
     JSON.stringify(j.models.map((m) => m.rate)),
   );
@@ -595,7 +595,7 @@ console.log('\n[12] 剩余额度：GraphQL 用量换算百分比');
   j = await (await usage()).json();
   check('没 Analytics 权限 → USAGE_UNAVAILABLE', j.ok === false && j.error.code === 'USAGE_UNAVAILABLE');
   check('提示里说明要给 Token 加 Analytics 权限', /Analytics/.test(j.error.message));
-  check('失败时也下发 limit（前端据此本地估算）', j.limit === 10000, j.limit);
+  check('失败时仍下发 limit（供界面显示上限）', j.limit === 10000, j.limit);
 
   globalThis.__USAGE__ = 'noaccount';
   j = await (await usage()).json();
