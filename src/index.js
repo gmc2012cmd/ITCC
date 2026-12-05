@@ -6,6 +6,9 @@
  *    GET  /api/config   配置状态（Token 打码）
  *    POST /api/config   保存 Account ID + API Token 到 D1
  *    POST /api/chat     对话（可选携带最近 N 轮上下文），SSE 流式转发
+ *    POST /api/debate   双模型辩论（单轮发言 / 裁判点评），SSE
+ *    GET  /api/media/models  图片 / 视频生成模型清单
+ *    POST /api/media         文生图 / 文生视频（不带上下文 → 0 对话 token）
  *  绑定：env.DB (D1) / env.ASSETS (静态资源)
  * ============================================================
  */
@@ -229,6 +232,12 @@ export default {
       }
       if (url.pathname === '/api/debate' && request.method === 'POST') {
         return debate(request, env);
+      }
+      if (url.pathname === '/api/media/models' && request.method === 'GET') {
+        return getMediaModels(request);
+      }
+      if (url.pathname === '/api/media' && request.method === 'POST') {
+        return generateMedia(request, env);
       }
       return fail(request, 'NOT_FOUND', '接口不存在，请检查请求路径与方法。', 404);
     } catch (err) {
@@ -1548,6 +1557,378 @@ async function debate(request, env) {
   if (effort && reasoning) payload.reasoning_effort = effort;
 
   return streamChatUpstream(cfg, payload, { debate: { mode, side, round } }, request);
+}
+
+/* ------------------------- 图像 / 视频生成 ------------------------- */
+
+/**
+ * 设计要点（"节 token"就落在这三点上）：
+ *   1. 独立端点、零上下文：不读 history、不带 system prompt，只发一小段 prompt
+ *      → 对话 token 消耗恒为 0，花的是 Workers AI 的 Neurons（按张/按秒算）
+ *   2. prompt 硬上限 600 字：再长也不会更准，只是白烧额度
+ *   3. 结果只存在于浏览器里（data URL / blob），绝不回写对话历史
+ */
+const MEDIA_MAX_PROMPT = 600;
+const MEDIA_MAX_COUNT = 4;
+const DEFAULT_MEDIA_IMAGE = '@cf/black-forest-labs/flux-1-schnell';
+const DEFAULT_MEDIA_VIDEO = 'lightricks/ltx-2-5-fast';
+
+const MEDIA_MODELS = [
+  {
+    id: '@cf/black-forest-labs/flux-1-schnell',
+    label: 'FLUX.1 Schnell',
+    vendor: 'Black Forest Labs',
+    kind: 'image',
+    desc: '最快最省，写实与插画都稳',
+    badge: '推荐',
+    cost: '最省',
+    // 步数越多越慢越贵；4 步已经够用，8 步只在追细节时才值得
+    steps: { min: 1, max: 8, def: 4, options: [2, 4, 6, 8] },
+    sizes: null, // 固定 1024×1024，不给无谓的选项
+  },
+  {
+    id: '@cf/bytedance/stable-diffusion-xl-lightning',
+    label: 'SDXL Lightning',
+    vendor: 'ByteDance',
+    kind: 'image',
+    desc: '少步数出 1024px，质感在线',
+    cost: '省',
+    steps: null,
+    sizes: ['1024x1024', '768x1024', '1024x768'],
+  },
+  {
+    id: '@cf/lykon/dreamshaper-8-lcm',
+    label: 'DreamShaper 8 LCM',
+    vendor: 'Lykon',
+    kind: 'image',
+    desc: '偏插画／二次元混合风格',
+    cost: '省',
+    steps: { min: 4, max: 12, def: 6, options: [4, 6, 8, 12] },
+    sizes: ['1024x1024', '768x1024', '1024x768'],
+  },
+  {
+    id: '@cf/stabilityai/stable-diffusion-xl-base-1.0',
+    label: 'SDXL 1.0',
+    vendor: 'Stability AI',
+    kind: 'image',
+    desc: '经典底模，风格可控性最好',
+    cost: '中等',
+    steps: { min: 8, max: 30, def: 20, options: [10, 20, 30] },
+    sizes: ['1024x1024', '768x1024', '1024x768', '512x512'],
+  },
+  {
+    id: DEFAULT_MEDIA_VIDEO,
+    label: 'LTX-2.5 Fast',
+    vendor: 'Lightricks',
+    kind: 'video',
+    unified: true, // 走统一 /ai/run（{model,input}），不是经典 /ai/run/<model>
+    desc: '真·文生视频，自带音轨',
+    badge: '实验',
+    cost: '按秒计费',
+    durations: [6, 8],
+    resolutions: ['1280x720', '720x1280', '1920x1080'],
+  },
+];
+
+function mediaModelInfo(id) {
+  return MEDIA_MODELS.find((m) => m.id === id) || null;
+}
+
+/** 合并可选字段：不塞 undefined，也不会把对象拼成数组 */
+function withOptional(base, extra) {
+  return extra ? { ...base, ...extra } : { ...base };
+}
+
+/** 按模型挑参数：Cloudflare 每个模型的 schema 都不一样，多塞字段会直接 400 */
+function buildMediaInput(model, opts) {
+  const prompt = opts.prompt;
+  const negative = opts.negative || '';
+  const [w, h] = String(opts.size || '1024x1024')
+    .split('x')
+    .map((n) => Number(n) || 1024);
+
+  switch (model.id) {
+    case '@cf/black-forest-labs/flux-1-schnell':
+      // 只吃 prompt + steps，尺寸是固定的
+      return { prompt, steps: clampNum(opts.steps, 1, 8, 4) };
+    case '@cf/stabilityai/stable-diffusion-xl-base-1.0':
+      return withOptional(
+        { prompt, num_steps: clampNum(opts.steps, 8, 30, 20), guidance: 7.5, width: w, height: h },
+        negative ? { negative_prompt: negative } : null,
+      );
+    case '@cf/bytedance/stable-diffusion-xl-lightning':
+      return withOptional({ prompt, width: w, height: h }, negative ? { negative_prompt: negative } : null);
+    case '@cf/lykon/dreamshaper-8-lcm':
+      return withOptional(
+        { prompt, num_steps: clampNum(opts.steps, 4, 12, 6), guidance: 7.5 },
+        negative ? { negative_prompt: negative } : null,
+      );
+    default:
+      // 视频模型（统一接口）：时长/分辨率按秒计费，别给太贪
+      if (model.kind === 'video') {
+        return {
+          prompt,
+          duration: [6, 8, 10].includes(Number(opts.duration)) ? Number(opts.duration) : 6,
+          resolution: model.resolutions.includes(opts.size) ? opts.size : '1280x720',
+          fps: 24,
+          generate_audio: true,
+        };
+      }
+      return withOptional({ prompt }, negative ? { negative_prompt: negative } : null);
+  }
+}
+
+function clampNum(v, min, max, fallback) {
+  const n = Number(v);
+  if (!Number.isFinite(n)) return fallback;
+  return Math.min(Math.max(Math.trunc(n), min), max);
+}
+
+/** 极简字节 → base64（Workers 里 btoa 只吃二进制字符串，得自己分块） */
+function bytesToBase64(bytes) {
+  let bin = '';
+  const chunk = 0x8000;
+  for (let i = 0; i < bytes.length; i += chunk) {
+    bin += String.fromCharCode.apply(null, bytes.subarray(i, i + chunk));
+  }
+  return btoa(bin);
+}
+
+function base64ToBytes(s) {
+  try {
+    const clean = String(s || '')
+      .replace(/^data:[^;]+;base64,/, '')
+      .replace(/\s+/g, '');
+    if (!clean || clean.length > 16 * 1024 * 1024) return null;
+    const bin = atob(clean);
+    const out = new Uint8Array(bin.length);
+    for (let i = 0; i < bin.length; i++) out[i] = bin.charCodeAt(i);
+    return out;
+  } catch {
+    return null;
+  }
+}
+
+/** 认字节头比信 Content-Type 准：上游有时一律回 application/octet-stream */
+function sniffMediaMime(bytes) {
+  if (!bytes || bytes.length < 12) return null;
+  if (bytes[0] === 0x89 && bytes[1] === 0x50 && bytes[2] === 0x4e) return 'image/png';
+  if (bytes[0] === 0xff && bytes[1] === 0xd8) return 'image/jpeg';
+  if (bytes[0] === 0x52 && bytes[1] === 0x49 && bytes[8] === 0x57) return 'image/webp';
+  if (bytes[4] === 0x66 && bytes[5] === 0x74 && bytes[6] === 0x79 && bytes[7] === 0x70) return 'video/mp4';
+  if (bytes[0] === 0x1a && bytes[1] === 0x45) return 'video/webm';
+  if (bytes[0] === 0x00 && bytes[1] === 0x00 && bytes[2] === 0x00 && bytes[5] === 0x66) return 'video/mp4';
+  return null;
+}
+
+/**
+ * 上游返回可能是三种形态之一，全部收敛成 { kind, mime?, data_url?, url? }：
+ *   1. 纯二进制（SDXL / Lightning 直接回 PNG）
+ *   2. JSON + base64（flux-1-schnell → result.image）
+ *   3. JSON + 远程 URL（统一接口 → result.video）
+ */
+async function parseMediaResponse(res) {
+  const ct = String(res.headers.get('content-type') || '').toLowerCase();
+
+  if (/^(image|video)\//.test(ct) || /application\/octet-stream/.test(ct)) {
+    const bytes = new Uint8Array(await res.arrayBuffer());
+    if (!bytes.length) return null;
+    const mime = sniffMediaMime(bytes) || ct.split(';')[0] || 'image/png';
+    return {
+      kind: mime.startsWith('video') ? 'video' : 'image',
+      mime,
+      data_url: `data:${mime};base64,${bytesToBase64(bytes)}`,
+      bytes: bytes.length,
+    };
+  }
+
+  const text = await res.text();
+  let body = null;
+  try {
+    body = JSON.parse(text);
+  } catch {
+    return null;
+  }
+  if (!body || body.success === false) return null;
+  if (Array.isArray(body.errors) && body.errors.length) return null;
+
+  const r = body.result ?? body;
+  const candidates = [
+    r?.image,
+    r?.video,
+    r?.url,
+    r?.b64_json,
+    Array.isArray(r?.image) ? r.image[0] : null,
+    typeof r === 'string' ? r : null,
+    body.image,
+    body.video,
+    body.url,
+  ];
+
+  for (const c of candidates) {
+    if (typeof c !== 'string' || !c) continue;
+    if (/^https?:\/\//i.test(c)) {
+      return { kind: /\.(mp4|webm|mov)(\?|$)/i.test(c) ? 'video' : 'image', url: c };
+    }
+    const bytes = base64ToBytes(c);
+    if (!bytes) continue;
+    const mime = sniffMediaMime(bytes) || 'image/png';
+    return {
+      kind: mime.startsWith('video') ? 'video' : 'image',
+      mime,
+      data_url: `data:${mime};base64,${bytesToBase64(bytes)}`,
+      bytes: bytes.length,
+    };
+  }
+  return null;
+}
+
+/** GET /api/media/models —— 创作台用；跟对话模型列表分开，互不干扰 */
+function getMediaModels(request) {
+  return json(request, {
+    ok: true,
+    models: MEDIA_MODELS.map((m) => ({
+      id: m.id,
+      label: m.label,
+      vendor: m.vendor,
+      kind: m.kind,
+      desc: m.desc,
+      badge: m.badge || '',
+      cost: m.cost,
+      steps: m.steps || null,
+      sizes: m.sizes || m.resolutions || null,
+      durations: m.durations || null,
+    })),
+    defaults: { image: DEFAULT_MEDIA_IMAGE, video: DEFAULT_MEDIA_VIDEO },
+    limits: { prompt: MEDIA_MAX_PROMPT, count: MEDIA_MAX_COUNT, tokens: 0 },
+  });
+}
+
+/** POST /api/media —— 一次调用生成一张图 / 一段视频 */
+async function generateMedia(request, env) {
+  let body;
+  try {
+    body = await request.json();
+  } catch {
+    return fail(request, 'BAD_JSON', '请求体不是合法的 JSON。', 400);
+  }
+
+  const cfg = await readConfig(env);
+  if (!cfg?.api_token || !cfg?.account_id) {
+    return fail(request, 'NOT_CONFIGURED', '尚未完成配置。请先在"设置"里填写 Account ID 与 API Token。', 412);
+  }
+
+  const wantKind = body?.kind === 'video' ? 'video' : 'image';
+  const known = mediaModelInfo(String(body?.model || ''));
+  // 只允许清单内的模型：任意 @cf/ 字符串都放行会变成"随便烧额度"的口子
+  const model = known && known.kind === wantKind ? known : mediaModelInfo(wantKind === 'video' ? DEFAULT_MEDIA_VIDEO : DEFAULT_MEDIA_IMAGE);
+
+  const prompt = String(body?.prompt ?? '')
+    .replace(/\s+/g, ' ')
+    .trim();
+  if (!prompt) return fail(request, 'EMPTY_PROMPT', '先写一句画面描述再生成。', 400);
+  if (prompt.length > MEDIA_MAX_PROMPT) {
+    return fail(request, 'PROMPT_TOO_LONG', `提示词太长（${prompt.length} 字），上限 ${MEDIA_MAX_PROMPT} 字。`, 400);
+  }
+
+  const input = buildMediaInput(model, {
+    prompt,
+    negative: String(body?.negative || '').slice(0, 240),
+    size: String(body?.size || ''),
+    steps: body?.steps,
+    duration: body?.duration,
+  });
+
+  const base = `https://api.cloudflare.com/client/v4/accounts/${cfg.account_id}`;
+  const headers = { Authorization: `Bearer ${cfg.api_token}`, 'Content-Type': 'application/json' };
+  const timeout = model.kind === 'video' ? 180_000 : 60_000;
+
+  const call = (payload, useUnified) =>
+    fetch(useUnified ? `${base}/ai/run` : `${base}/ai/run/${model.id}`, {
+      method: 'POST',
+      headers,
+      body: JSON.stringify(payload),
+      signal: AbortSignal.timeout(timeout),
+    });
+
+  const t0 = Date.now();
+  let upstream;
+  try {
+    upstream = await call(model.unified ? { model: model.id, input } : input, Boolean(model.unified));
+
+    // 各模型 schema 差异大：被拒时退到「只发 prompt」再试一次，比让用户自己瞎猜强
+    if (!upstream.ok && upstream.status === 400 && Object.keys(input).length > 1) {
+      const peek = await upstream.clone().text().catch(() => '');
+      if (/input|schema|unknown|unexpected|required|type|oneof/i.test(peek)) {
+        const minimal = model.unified
+          ? { model: model.id, input: { prompt } }
+          : { prompt };
+        upstream = await call(minimal, Boolean(model.unified));
+      }
+    }
+  } catch (e) {
+    const msg = String(e?.message || e);
+    if (/abort|timeout/i.test(msg)) {
+      return fail(
+        request,
+        'MEDIA_TIMEOUT',
+        model.kind === 'video'
+          ? '视频生成超时了（超过 3 分钟）。换短一点的描述、或把时长调到 6 秒再试。'
+          : '出图超时了（超过 60 秒）。稍等几秒重试，或换成 FLUX.1 Schnell（最快）。',
+        504,
+      );
+    }
+    return fail(request, 'MEDIA_NETWORK', `连接上游失败：${msg.slice(0, 160)}`, 502);
+  }
+
+  if (!upstream.ok) {
+    const raw = await upstream.text().catch(() => '');
+    const info = translateUpstreamError(upstream.status, raw);
+    console.error('[media] upstream error', upstream.status, String(raw).slice(0, 300));
+    // 视频模型多是第三方、要走统一接口，失败原因和对话模型不一样，话术单独给
+    if (model.kind === 'video') {
+      return json(
+        request,
+        {
+          ok: false,
+          error: {
+            code: 'VIDEO_MODEL_UNAVAILABLE',
+            message:
+              '这个原生视频模型在你的账号上跑不通（多数账号还没开通，且按秒计费）。用「分镜动画」吧：同一套图片模型连出几张分镜，在浏览器里合成 WebM，零额外开通成本。',
+            detail: info.detail,
+          },
+        },
+        400,
+      );
+    }
+    return fail(request, info.code, info.message, info.status, info.detail);
+  }
+
+  const media = await parseMediaResponse(upstream);
+  if (!media) {
+    return fail(
+      request,
+      'MEDIA_EMPTY',
+      '模型没有返回可用的图片／视频。换个模型或改写提示词再试。',
+      502,
+      '上游返回格式无法识别（既不是二进制图片，也没有 result.image / result.video 字段）',
+    );
+  }
+
+  return json(request, {
+    ok: true,
+    kind: media.kind,
+    model: model.id,
+    label: model.label,
+    prompt,
+    prompt_chars: prompt.length,
+    tokens: 0, // 明确回传：本次对话 token 消耗为 0
+    mime: media.mime || '',
+    data_url: media.data_url || '',
+    url: media.url || '',
+    bytes: media.bytes || 0,
+    ms: Date.now() - t0,
+  });
 }
 
 function callUpstream(cfg, payload) {

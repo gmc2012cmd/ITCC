@@ -94,6 +94,41 @@ ON CONFLICT(id) DO UPDATE SET
 | GET | `/api/config` | 是否已配置；`account_id` 明文返回，**Token 打码** |
 | POST | `/api/config` | 保存/更新；`api_token` 传空串表示沿用旧值 |
 | POST | `/api/chat` | 对话（可带最近 N 轮上下文），返回 `text/event-stream` |
+| POST | `/api/debate` | 双模型辩论单轮发言 / 裁判点评，返回 SSE |
+| GET | `/api/media/models` | 图片 / 视频生成模型清单（与对话模型分开） |
+| POST | `/api/media` | 文生图 / 文生视频，**0 对话 token** |
+
+### POST /api/media（图片 / 视频）
+
+「创作台」用的独立通道。三条硬规矩，都是为了省额度：
+
+1. **不读对话上下文**：请求只带一段 `prompt`，不带 `messages`、不带 system prompt —— 对话 token 恒为 0，只消耗 Neurons（按张 / 按秒计费）。
+2. **prompt 上限 600 字**：再长也不会更准，只是白烧。
+3. **结果不回写历史**：图片以 `data_url`、远程视频以 `url` 返回，只存在浏览器里，不占任何上下文。
+
+```json
+{
+  "kind": "image",
+  "model": "@cf/black-forest-labs/flux-1-schnell",
+  "prompt": "黄昏的东京街头，霓虹倒映在湿漉漉的柏油路上，电影质感",
+  "size": "1024x1024",
+  "steps": 4
+}
+```
+
+返回：
+
+```json
+{ "ok": true, "kind": "image", "tokens": 0, "mime": "image/png",
+  "data_url": "data:image/png;base64,...", "bytes": 482113, "ms": 1840 }
+```
+
+上游三种返回形态都会被归一化：二进制 PNG（SDXL / Lightning）、JSON `result.image`（flux-1-schnell）、远程 `result.video`（统一接口的视频模型）。模型 schema 不接受额外字段时，会自动降级成「只发 prompt」重试一次。
+
+**视频怎么来的？** 两条路：
+
+- **分镜动画（默认，稳定）**：同一 prompt 连出 N 张分镜 → 浏览器 canvas + MediaRecorder 合成 WebM（带推拉与交叉淡入）。成本 = N 张图，不需要账号开通任何视频模型。
+- **原生文生视频（实验）**：`lightricks/ltx-2-5-fast`，走统一 `/ai/run`，**按秒计费**且多数免费账号跑不通，失败会提示改用分镜动画。
 
 ### POST /api/config
 

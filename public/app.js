@@ -234,7 +234,13 @@ function clearEmpty() {
 
 function restoreEmpty() {
   const has = state.history.length > 0;
-  $('emptyState').classList.toggle('hidden', has);
+  // 在辩论 / PK / 创作台里不该冒出空状态
+  const inStage =
+    mediaState.active ||
+    debateState.active ||
+    !$('pkStage').classList.contains('hidden') ||
+    !$('debateStage').classList.contains('hidden');
+  $('emptyState').classList.toggle('hidden', has || inStage);
 }
 
 function renderUserMessage(text) {
@@ -2402,6 +2408,728 @@ function exitPK() {
   restoreEmpty();
 }
 
+/* ============================ 创作台（图片 / 视频） ============================ */
+
+/**
+ * 全程 0 对话 token：
+ *   - 请求只带一小段 prompt，后端不带 system、不带 history
+ *   - 结果只存在浏览器里（data URL / blob），从不回写对话历史
+ *   - 同提示词同参数再点一次，直接用上次结果（cache），连 Neurons 也不花
+ */
+
+const MEDIA_PRESETS = {
+  image: [
+    '黄昏的东京街头，霓虹倒映在湿漉漉的柏油路上，电影质感',
+    '一只穿宇航服的橘猫漂浮在星云里，扁平插画风',
+    '极简白色房间，一束光斜切过墙面，建筑摄影',
+    'Chinese ink painting of misty mountains, minimal, lots of negative space',
+  ],
+  video: [
+    '海浪拍打黑色礁石，慢镜头，晨雾',
+    '云层在雪山上方流动，延时摄影',
+    'neon rain in a cyberpunk alley, camera slowly pushes in',
+  ],
+};
+
+// 本地扩写用的风格词：纯规则拼接，不调用任何模型
+const MEDIA_STYLES = ['电影质感', '柔和自然光', '浅景深', '高细节', '35mm 胶片颗粒', '青橙色调'];
+
+// 分镜节奏：把一句 prompt 拆成「开场→推进→特写→收尾」，看起来才像一段片子
+const STORY_BEATS = {
+  3: ['远景开场', '镜头缓慢推近主体', '拉远收尾'],
+  4: ['远景开场', '镜头缓慢推近', '主体特写', '拉远收尾'],
+  6: ['远景开场', '镜头缓慢推近', '主体入画', '细节特写', '视角缓缓抬升', '拉远收尾'],
+  8: ['远景开场', '镜头缓慢推近', '主体入画', '细节特写', '光影变化', '视角缓缓抬升', '环绕主体', '拉远收尾'],
+};
+
+const SEC_PER_FRAME = 1.8; // 每张分镜停留时长，决定成片长度
+
+const mediaState = {
+  active: false,
+  kind: 'image', // image | video
+  models: [],
+  model: '',
+  size: '',
+  steps: 0,
+  count: 1,
+  frames: 4,
+  duration: 6,
+  busy: false,
+  aborted: false,
+  abort: null,
+  items: [],
+  cache: new Map(), // 同提示词复用，省 Neurons
+  seq: 0,
+};
+
+const fmtBytes = (n) =>
+  n >= 1048576 ? `${(n / 1048576).toFixed(1)} MB` : n >= 1024 ? `${Math.round(n / 1024)} KB` : `${n} B`;
+
+function currentMediaModel() {
+  return mediaState.models.find((m) => m.id === mediaState.model) || null;
+}
+
+/* ---------------- 舞台进出 ---------------- */
+
+async function openMediaStage() {
+  if (state.streaming) stopStreaming();
+  mediaState.active = true;
+  $('emptyState').classList.add('hidden');
+  $('chatList').classList.add('hidden');
+  $('composerBar').classList.add('hidden');
+  $('mediaStage').classList.remove('hidden');
+
+  const scroller = $('scroller');
+  scroller.classList.remove('max-w-3xl');
+  scroller.classList.add('max-w-4xl');
+
+  renderMediaPresets();
+  await loadMediaModels();
+  renderMediaControls();
+  renderMediaGrid();
+  renderMediaFooter();
+  window.scrollTo({ top: 0, behavior: 'smooth' });
+  setTimeout(() => $('mediaPrompt')?.focus(), 80);
+}
+
+function exitMediaStage() {
+  if (!mediaState.active) return;
+  if (mediaState.busy) stopMedia();
+  mediaState.active = false;
+  $('mediaStage').classList.add('hidden');
+  const scroller = $('scroller');
+  scroller.classList.remove('max-w-4xl');
+  scroller.classList.add('max-w-3xl');
+  $('chatList').classList.remove('hidden');
+  $('composerBar').classList.remove('hidden');
+  restoreEmpty();
+}
+
+async function loadMediaModels() {
+  try {
+    const r = await fetch('/api/media/models');
+    const j = await r.json();
+    if (j?.ok && Array.isArray(j.models) && j.models.length) {
+      mediaState.models = j.models;
+      return;
+    }
+  } catch {}
+  // 接口不通也让界面能用（后端仍会兜底到默认模型）
+  mediaState.models = [
+    { id: '@cf/black-forest-labs/flux-1-schnell', label: 'FLUX.1 Schnell', kind: 'image', cost: '最省', desc: '' },
+  ];
+}
+
+/* ---------------- 控件渲染 ---------------- */
+
+function syncMediaTabs() {
+  $('mediaKindTabs')
+    .querySelectorAll('[data-kind]')
+    .forEach((b) => {
+      const on = b.dataset.kind === mediaState.kind;
+      b.className =
+        'flex-1 rounded-lg px-3 py-1.5 text-[12.5px] font-medium transition ' +
+        (on ? 'bg-surface text-ink shadow-[0_1px_3px_rgba(0,0,0,.07)]' : 'text-ink-soft hover:text-ink');
+    });
+}
+
+function renderMediaPresets() {
+  const box = $('mediaPresets');
+  box.innerHTML = '';
+  (MEDIA_PRESETS[mediaState.kind] || []).forEach((p) => {
+    const b = document.createElement('button');
+    b.type = 'button';
+    b.className =
+      'max-w-full truncate rounded-full bg-surface-soft px-2.5 py-1 text-[11px] text-ink-soft transition hover:bg-surface-mute hover:text-ink';
+    b.textContent = p;
+    b.title = p;
+    b.onclick = () => {
+      $('mediaPrompt').value = p;
+      updateMediaTip();
+    };
+    box.appendChild(b);
+  });
+}
+
+function renderMediaControls() {
+  syncMediaTabs();
+  const isVideo = mediaState.kind === 'video';
+  const list = mediaState.models.filter((m) => m.kind === mediaState.kind);
+
+  // 模型
+  const sel = $('mediaModel');
+  const opts = isVideo
+    ? [`<option value="storyboard">分镜动画 · 最省（浏览器合成）</option>`].concat(
+        list.map((m) => `<option value="${m.id}">${escapeHtml(m.label)} · ${escapeHtml(m.cost || '')}</option>`),
+      )
+    : list.map((m) => `<option value="${m.id}">${escapeHtml(m.label)} · ${escapeHtml(m.cost || '')}</option>`);
+  sel.innerHTML = opts.join('');
+  if (![...sel.options].some((o) => o.value === mediaState.model)) {
+    mediaState.model = sel.options[0]?.value || '';
+  }
+  sel.value = mediaState.model;
+
+  const m = currentMediaModel();
+  const storyboard = isVideo && mediaState.model === 'storyboard';
+  const nativeVideo = isVideo && !storyboard;
+
+  // 尺寸 / 画幅
+  const sizeSel = $('mediaSize');
+  if (storyboard) {
+    const aspects = ['16:9', '9:16', '1:1'];
+    sizeSel.innerHTML = aspects.map((a) => `<option value="${a}">画幅 ${a}</option>`).join('');
+    if (!aspects.includes(mediaState.size)) mediaState.size = '16:9';
+    sizeSel.value = mediaState.size;
+    sizeSel.classList.remove('hidden');
+  } else if (m?.sizes?.length) {
+    sizeSel.innerHTML = m.sizes.map((s) => `<option value="${s}">${s.replace('x', ' × ')}</option>`).join('');
+    if (!m.sizes.includes(mediaState.size)) mediaState.size = m.sizes[0];
+    sizeSel.value = mediaState.size;
+    sizeSel.classList.remove('hidden');
+  } else {
+    mediaState.size = '';
+    sizeSel.classList.add('hidden');
+  }
+
+  // 步数（只对支持的模型显示）
+  const stepSel = $('mediaSteps');
+  if (m?.steps?.options?.length) {
+    stepSel.innerHTML = m.steps.options.map((n) => `<option value="${n}">${n} 步</option>`).join('');
+    if (!m.steps.options.includes(mediaState.steps)) mediaState.steps = m.steps.def;
+    stepSel.value = String(mediaState.steps);
+    stepSel.classList.remove('hidden');
+  } else {
+    mediaState.steps = 0;
+    stepSel.classList.add('hidden');
+  }
+
+  // 第三格：张数 / 帧数 / 时长（同一位置，按模式切换语义，少一个控件少一分犹豫）
+  const ex = $('mediaExtra');
+  if (storyboard) {
+    ex.innerHTML = [3, 4, 6, 8].map((n) => `<option value="${n}">${n} 帧</option>`).join('');
+    if (![3, 4, 6, 8].includes(mediaState.frames)) mediaState.frames = 4;
+    ex.value = String(mediaState.frames);
+  } else if (nativeVideo) {
+    const ds = m?.durations?.length ? m.durations : [6, 8];
+    ex.innerHTML = ds.map((n) => `<option value="${n}">${n} 秒</option>`).join('');
+    if (!ds.includes(mediaState.duration)) mediaState.duration = ds[0];
+    ex.value = String(mediaState.duration);
+  } else {
+    ex.innerHTML = [1, 2, 4].map((n) => `<option value="${n}">出图 ${n} 张</option>`).join('');
+    if (![1, 2, 4].includes(mediaState.count)) mediaState.count = 1;
+    ex.value = String(mediaState.count);
+  }
+  ex.classList.remove('hidden');
+
+  updateMediaTip();
+}
+
+function updateMediaTip() {
+  const m = currentMediaModel();
+  const isVideo = mediaState.kind === 'video';
+  const storyboard = isVideo && mediaState.model === 'storyboard';
+  let t = '';
+
+  if (storyboard) {
+    const n = mediaState.frames;
+    t = `连出 ${n} 张同题分镜（= ${n} 次出图），在浏览器里合成约 ${Math.round(n * SEC_PER_FRAME)} 秒的 WebM。`;
+  } else if (isVideo) {
+    t = `${m?.desc || ''}第三方模型，按秒计费，多数免费账户跑不通；失败会自动提示改用分镜动画。`;
+  } else if (m) {
+    t = `${m.desc || ''}${m.sizes?.length ? '' : ' · 尺寸固定 1024×1024'}${m.steps ? ' · 步数越低越快越省' : ''}。`;
+  }
+
+  const chars = ($('mediaPrompt')?.value || '').length;
+  $('mediaTip').innerHTML = `${escapeHtml(t)}提示词 ${chars}/600 字，只发这一小段，不带任何上下文。<span id="mediaProgress" class="ml-1 font-medium text-ink"></span>`;
+}
+
+/* ---------------- 结果卡片 ---------------- */
+
+function mediaFileName(item) {
+  const ext =
+    item.kind === 'video'
+      ? item.mime?.includes('mp4')
+        ? 'mp4'
+        : 'webm'
+      : item.mime?.includes('jpeg')
+        ? 'jpg'
+        : item.mime?.includes('webp')
+          ? 'webp'
+          : 'png';
+  const stamp = new Date().toISOString().replace(/[:.]/g, '-').slice(0, 19);
+  return `ai-${item.kind}-${stamp}.${ext}`;
+}
+
+function downloadMedia(item) {
+  const a = document.createElement('a');
+  a.href = item.src;
+  a.download = mediaFileName(item);
+  a.rel = 'noopener';
+  document.body.appendChild(a);
+  a.click();
+  a.remove();
+}
+
+function renderMediaCard(item) {
+  const fig = document.createElement('figure');
+  fig.className = 'overflow-hidden rounded-2xl bg-surface ring-1 ring-line';
+
+  const media =
+    item.kind === 'video'
+      ? `<video src="${item.src}" class="block w-full bg-black" controls loop muted playsinline preload="metadata"></video>`
+      : `<img src="${item.src}" alt="" loading="lazy" class="block w-full">`;
+
+  const strip = item.frames?.length
+    ? `<div class="flex gap-1 overflow-x-auto border-t border-line p-1.5">${item.frames
+        .map(
+          (f, i) =>
+            `<img src="${f}" alt="" class="h-11 w-11 shrink-0 cursor-pointer rounded object-cover ring-1 ring-line" data-frame="${i}" title="第 ${i + 1} 帧">`,
+        )
+        .join('')}</div>`
+    : '';
+
+  fig.innerHTML = `${media}${strip}
+    <figcaption class="space-y-1.5 px-3 py-2.5">
+      <div class="line-clamp-2 text-[12px] leading-relaxed text-ink-soft">${escapeHtml(item.prompt || '')}</div>
+      <div class="flex flex-wrap items-center gap-1.5 text-[10.5px] text-ink-mute">
+        <span class="rounded bg-surface-soft px-1.5 py-0.5 font-medium text-ink-soft">${escapeHtml(item.label || '')}</span>
+        <span class="rounded bg-surface-soft px-1.5 py-0.5 font-mono">0 token</span>
+        ${item.ms ? `<span class="tabular-nums">${(item.ms / 1000).toFixed(1)}s</span>` : ''}
+        ${item.bytes ? `<span class="tabular-nums">${fmtBytes(item.bytes)}</span>` : ''}
+        ${item.note ? `<span>${escapeHtml(item.note)}</span>` : ''}
+      </div>
+      <div class="flex items-center gap-1.5 pt-0.5">
+        <button type="button" data-act="dl"
+          class="rounded-md bg-surface-mute px-2 py-1 text-[11px] font-medium text-ink transition hover:bg-line">下载</button>
+        <button type="button" data-act="copy"
+          class="rounded-md px-1.5 py-1 text-[11px] text-ink-mute transition hover:bg-surface-mute hover:text-ink">复制提示词</button>
+        <button type="button" data-act="rm"
+          class="ml-auto rounded-md px-1.5 py-1 text-[11px] text-ink-mute transition hover:bg-surface-mute hover:text-ink">删除</button>
+      </div>
+    </figcaption>`;
+
+  fig.addEventListener('click', (e) => {
+    const btn = e.target.closest('[data-act]');
+    if (btn) {
+      const act = btn.dataset.act;
+      if (act === 'dl') downloadMedia(item);
+      if (act === 'copy') {
+        navigator.clipboard?.writeText(item.prompt || '').then(
+          () => toast('提示词已复制', 'ok'),
+          () => toast('复制失败，请手动选择', 'error'),
+        );
+      }
+      if (act === 'rm') {
+        mediaState.items = mediaState.items.filter((x) => x.id !== item.id);
+        renderMediaGrid();
+        renderMediaFooter();
+      }
+      return;
+    }
+    // 点分镜缩略图 → 单独下载那一帧
+    const fr = e.target.closest('[data-frame]');
+    if (fr) {
+      const idx = Number(fr.dataset.frame);
+      downloadMedia({ kind: 'image', mime: 'image/png', src: item.frames[idx] });
+    }
+  });
+
+  return fig;
+}
+
+function renderMediaGrid() {
+  const grid = $('mediaGrid');
+  grid.innerHTML = '';
+  mediaState.items.forEach((it) => grid.appendChild(renderMediaCard(it)));
+}
+
+function renderMediaFooter() {
+  const box = $('mediaFooter');
+  const n = mediaState.items.length;
+  box.innerHTML = `
+    <button id="btnMediaBack" type="button"
+      class="rounded-xl bg-ink px-3.5 py-1.5 text-[12.5px] font-medium text-white transition hover:bg-ink/80">回到对话</button>
+    ${
+      n
+        ? `<button id="btnMediaClear" type="button"
+             class="rounded-xl px-3 py-1.5 text-[12.5px] font-medium text-ink-soft transition hover:bg-surface-mute">清空 ${n} 个结果</button>`
+        : ''
+    }
+    <span class="ml-auto text-[11px] text-ink-mute">本次 ${n} 个 · 对话 token 消耗 0</span>`;
+
+  $('btnMediaBack').onclick = exitMediaStage;
+  const clr = $('btnMediaClear');
+  if (clr) {
+    clr.onclick = () => {
+      mediaState.items.forEach((it) => {
+        if (it.src?.startsWith('blob:')) URL.revokeObjectURL(it.src);
+      });
+      mediaState.items = [];
+      renderMediaGrid();
+      renderMediaFooter();
+    };
+  }
+}
+
+function addMediaItem(item) {
+  item.id = `m${++mediaState.seq}`;
+  mediaState.items.unshift(item);
+  // 结果里是整张图的 data URL，留太多会把内存吃满；只保留最近 24 个
+  if (mediaState.items.length > 24) {
+    const dropped = mediaState.items.pop();
+    if (dropped?.src?.startsWith('blob:')) URL.revokeObjectURL(dropped.src);
+  }
+  renderMediaGrid();
+  renderMediaFooter();
+}
+
+/** 复用缓存也设上限，避免把整场会话的图都攒在内存里 */
+function rememberMedia(key, item) {
+  mediaState.cache.set(key, item);
+  if (mediaState.cache.size > 12) {
+    const oldest = mediaState.cache.keys().next().value;
+    mediaState.cache.delete(oldest);
+  }
+}
+
+/* ---------------- 交互 ---------------- */
+
+function setMediaBusy(busy, label) {
+  mediaState.busy = Boolean(busy);
+  const btn = $('btnMediaGen');
+  if (btn) {
+    // 忙时按钮固定显示「停止」：进度放在提示行，避免按钮宽度来回跳
+    btn.textContent = busy ? '停止' : '生成';
+    btn.className =
+      'rounded-xl px-3.5 py-1.5 text-[12.5px] font-medium text-white transition ' +
+      (busy ? 'bg-rose-600 hover:bg-rose-700' : 'bg-ink hover:bg-ink/80 disabled:cursor-not-allowed disabled:opacity-50');
+  }
+  const prog = $('mediaProgress');
+  if (prog) prog.textContent = busy ? label || '处理中…' : '';
+  ['mediaModel', 'mediaSize', 'mediaSteps', 'mediaExtra', 'btnMediaExpand', 'btnMediaBack'].forEach((id) => {
+    const el = $(id);
+    if (!el) return;
+    el.disabled = Boolean(busy);
+    // 用内联样式而不是 Tailwind 类：CDN 版按需生成，class 切换瞬间可能还没这条规则
+    el.style.opacity = busy ? '0.5' : '';
+  });
+}
+
+function stopMedia() {
+  mediaState.aborted = true;
+  mediaState.abort?.abort();
+}
+
+function switchMediaKind(kind) {
+  if (mediaState.busy || mediaState.kind === kind) return;
+  mediaState.kind = kind;
+  mediaState.model = ''; // 让 renderMediaControls 挑该模式的默认项
+  renderMediaPresets();
+  renderMediaControls();
+}
+
+function expandMediaPrompt() {
+  const ta = $('mediaPrompt');
+  const base = ta.value.trim();
+  if (!base) {
+    ta.focus();
+    toast('先写一句画面描述，再来扩写', 'error');
+    return;
+  }
+  const pool = MEDIA_STYLES.filter((s) => !base.includes(s)).sort(() => Math.random() - 0.5);
+  const add = pool.slice(0, 3);
+  if (!add.length) {
+    toast('风格词已经够全了', 'ok');
+    return;
+  }
+  ta.value = `${base}，${add.join('，')}`.slice(0, 600);
+  updateMediaTip();
+  toast('已补 3 个风格词 · 本地规则，0 消耗', 'ok');
+}
+
+/* ---------------- 生成 ---------------- */
+
+async function requestMedia(body) {
+  const r = await fetch('/api/media', {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify(body),
+    signal: mediaState.abort?.signal,
+  });
+  const j = await r.json().catch(() => null);
+  if (!j) throw Object.assign(new Error(`服务器返回异常（HTTP ${r.status}）`), { code: 'BAD_RESPONSE' });
+  if (!j.ok) {
+    throw Object.assign(new Error(j.error?.message || '生成失败，请稍后再试'), {
+      code: j.error?.code || 'MEDIA_FAIL',
+      detail: j.error?.detail || '',
+    });
+  }
+  return j;
+}
+
+function handleMediaError(e) {
+  if (e?.name === 'AbortError' || mediaState.aborted) {
+    toast('已停止', 'ok');
+    return;
+  }
+  toast(e?.message || '生成失败，稍后再试', 'error');
+  if (e?.detail) console.warn('[media]', e.detail);
+}
+
+async function startMedia() {
+  if (mediaState.busy) return;
+  const prompt = $('mediaPrompt').value.trim();
+  if (!prompt) {
+    toast('先写一句画面描述', 'error');
+    $('mediaPrompt').focus();
+    return;
+  }
+
+  mediaState.aborted = false;
+  mediaState.abort = new AbortController();
+
+  if (mediaState.kind === 'video' && mediaState.model === 'storyboard') return genStoryboard(prompt);
+  if (mediaState.kind === 'video') return genNativeVideo(prompt);
+  return genImages(prompt);
+}
+
+async function genImages(prompt) {
+  const n = mediaState.count;
+  const key = ['image', mediaState.model, mediaState.size, mediaState.steps, prompt].join('|');
+
+  // 同参数重复生成：直接复用，一次 Neurons 都不再花
+  if (n === 1 && mediaState.cache.has(key)) {
+    addMediaItem({ ...mediaState.cache.get(key), note: '复用上次结果 · 0 消耗' });
+    toast('同提示词已生成过，直接复用 · 本次 0 消耗', 'ok');
+    return;
+  }
+
+  try {
+    for (let i = 0; i < n; i++) {
+      if (mediaState.aborted) break;
+      setMediaBusy(true, n > 1 ? `出图 ${i + 1}/${n}` : '出图中…');
+      const j = await requestMedia({
+        kind: 'image',
+        model: mediaState.model,
+        prompt,
+        size: mediaState.size,
+        steps: mediaState.steps,
+      });
+      const item = {
+        kind: 'image',
+        src: j.data_url || j.url,
+        mime: j.mime,
+        prompt: j.prompt,
+        label: j.label,
+        ms: j.ms,
+        bytes: j.bytes,
+      };
+      if (n === 1) rememberMedia(key, item);
+      addMediaItem(item);
+    }
+  } catch (e) {
+    handleMediaError(e);
+  } finally {
+    setMediaBusy(false);
+  }
+}
+
+async function genStoryboard(prompt) {
+  const n = mediaState.frames;
+  const beats = STORY_BEATS[n] || STORY_BEATS[4];
+  const frames = [];
+
+  try {
+    for (let i = 0; i < n; i++) {
+      if (mediaState.aborted) break;
+      setMediaBusy(true, `分镜 ${i + 1}/${n}`);
+      const j = await requestMedia({
+        kind: 'image',
+        model: '', // 用后端默认图片模型：最便宜那一档
+        prompt: `${prompt}，${beats[i]}`,
+        size: '',
+        steps: 4,
+      });
+      frames.push(j.data_url || j.url);
+    }
+    if (!frames.length) return;
+
+    setMediaBusy(true, '合成中…');
+    let blob = null;
+    try {
+      blob = await stitchFramesToVideo(frames, mediaState.size, (p) =>
+        setMediaBusy(true, `合成 ${Math.round(p * 100)}%`),
+      );
+    } catch (e) {
+      // 浏览器不支持录制 → 至少把分镜留下，别让用户白花额度
+      frames.forEach((src, i) =>
+        addMediaItem({
+          kind: 'image',
+          src,
+          mime: 'image/png',
+          prompt,
+          label: `分镜 ${i + 1}/${frames.length}`,
+          ms: 0,
+          bytes: 0,
+          note: '浏览器不支持本地合成，已保留单帧',
+        }),
+      );
+      toast('这个浏览器不支持本地合成视频，已保留分镜图', 'error');
+      return;
+    }
+
+    addMediaItem({
+      kind: 'video',
+      src: URL.createObjectURL(blob),
+      mime: blob.type || 'video/webm',
+      prompt,
+      label: `分镜动画 · ${frames.length} 帧`,
+      ms: 0,
+      bytes: blob.size,
+      frames,
+      note: `${frames.length} 张分镜合成 · 约 ${Math.round(frames.length * SEC_PER_FRAME)} 秒`,
+    });
+  } catch (e) {
+    handleMediaError(e);
+  } finally {
+    setMediaBusy(false);
+  }
+}
+
+async function genNativeVideo(prompt) {
+  setMediaBusy(true, '视频生成中…');
+  try {
+    const j = await requestMedia({
+      kind: 'video',
+      model: mediaState.model,
+      prompt,
+      size: mediaState.size,
+      duration: mediaState.duration,
+    });
+    addMediaItem({
+      kind: j.kind || 'video',
+      src: j.data_url || j.url,
+      mime: j.mime,
+      prompt: j.prompt,
+      label: j.label,
+      ms: j.ms,
+      bytes: j.bytes,
+      note: j.ms ? `${Math.round(j.ms / 1000)} 秒生成` : '',
+    });
+  } catch (e) {
+    handleMediaError(e);
+  } finally {
+    setMediaBusy(false);
+  }
+}
+
+/* ---------------- 浏览器端合成 WebM（分镜 → 视频） ---------------- */
+
+function loadImageEl(src) {
+  return new Promise((res, rej) => {
+    const img = new Image();
+    img.crossOrigin = 'anonymous';
+    img.onload = () => res(img);
+    img.onerror = () => rej(new Error('分镜图载入失败'));
+    img.src = src;
+  });
+}
+
+function pickRecorderMime() {
+  if (!window.MediaRecorder) return '';
+  const list = ['video/webm;codecs=vp9', 'video/webm;codecs=vp8', 'video/webm', 'video/mp4'];
+  for (const t of list) {
+    try {
+      if (MediaRecorder.isTypeSupported(t)) return t;
+    } catch {}
+  }
+  return '';
+}
+
+/** cover 裁剪 + 缓慢推拉，剪出来才有"镜头感"而不是幻灯片 */
+function drawKenBurns(ctx, img, W, H, idx, u) {
+  const zoom = idx % 2 === 0 ? 1.02 + 0.09 * u : 1.11 - 0.09 * u;
+  const scale = Math.max(W / img.naturalWidth, H / img.naturalHeight) * zoom;
+  const dw = img.naturalWidth * scale;
+  const dh = img.naturalHeight * scale;
+  const dx = (W - dw) / 2 + (idx % 2 ? -16 * u : 16 * u);
+  const dy = (H - dh) / 2;
+  ctx.fillStyle = '#000';
+  ctx.fillRect(0, 0, W, H);
+  ctx.drawImage(img, dx, dy, dw, dh);
+}
+
+async function stitchFramesToVideo(srcs, aspect, onProgress) {
+  if (!window.MediaRecorder || !HTMLCanvasElement.prototype.captureStream) {
+    throw new Error('NO_RECORDER');
+  }
+  const imgs = await Promise.all(srcs.map(loadImageEl));
+  const [aw, ah] = String(aspect || '16:9')
+    .split(':')
+    .map((n) => Number(n) || 16);
+  const W = 1280;
+  const H = Math.round((W * (ah || 9)) / (aw || 16) / 2) * 2;
+
+  const canvas = document.createElement('canvas');
+  canvas.width = W;
+  canvas.height = H;
+  const ctx = canvas.getContext('2d');
+  if (!ctx) throw new Error('NO_CANVAS');
+
+  const stream = canvas.captureStream(30);
+  const mime = pickRecorderMime();
+  const rec = new MediaRecorder(
+    stream,
+    mime ? { mimeType: mime, videoBitsPerSecond: 4_500_000 } : { videoBitsPerSecond: 4_500_000 },
+  );
+  const chunks = [];
+  rec.ondataavailable = (e) => {
+    if (e.data && e.data.size) chunks.push(e.data);
+  };
+  const stopped = new Promise((res) => {
+    rec.onstop = res;
+  });
+  rec.start(120);
+
+  const per = SEC_PER_FRAME;
+  const fade = 0.55;
+  const total = imgs.length * per;
+  const t0 = performance.now();
+
+  await new Promise((resolve) => {
+    const paint = () => {
+      const t = (performance.now() - t0) / 1000;
+      if (t >= total) {
+        resolve();
+        return;
+      }
+      const i = Math.min(imgs.length - 1, Math.floor(t / per));
+      const u = (t - i * per) / per;
+      drawKenBurns(ctx, imgs[i], W, H, i, u);
+
+      // 末尾交叉淡入下一帧
+      if (i + 1 < imgs.length && u > 1 - fade / per) {
+        const a = Math.min(1, Math.max(0, (u - (1 - fade / per)) / (fade / per)));
+        ctx.globalAlpha = a;
+        drawKenBurns(ctx, imgs[i + 1], W, H, i + 1, 0);
+        ctx.globalAlpha = 1;
+      }
+
+      onProgress?.(Math.min(1, t / total));
+      requestAnimationFrame(paint);
+    };
+    requestAnimationFrame(paint);
+  });
+
+  rec.stop();
+  await stopped;
+  stream.getTracks().forEach((tr) => tr.stop());
+
+  const blob = new Blob(chunks, { type: (mime || 'video/webm').split(';')[0] || 'video/webm' });
+  if (!blob.size) throw new Error('EMPTY_RECORDING');
+  return blob;
+}
+
 async function bootstrap() {
   renderSuggestions();
   loadHistory();
@@ -2461,6 +3189,43 @@ async function bootstrap() {
   $('btnSyncModels').addEventListener('click', syncModelsFromCloud);
   $('btnHealth').addEventListener('click', runModelHealth);
 
+  // 创作台（图片 / 视频）
+  $('btnMedia').addEventListener('click', openMediaStage);
+  $('btnMediaHint').addEventListener('click', openMediaStage);
+  $('btnMediaGen').addEventListener('click', () => (mediaState.busy ? stopMedia() : startMedia()));
+  $('btnMediaExpand').addEventListener('click', expandMediaPrompt);
+  $('mediaKindTabs').addEventListener('click', (e) => {
+    const b = e.target.closest('[data-kind]');
+    if (b) switchMediaKind(b.dataset.kind);
+  });
+  $('mediaModel').addEventListener('change', (e) => {
+    mediaState.model = e.target.value;
+    renderMediaControls();
+  });
+  $('mediaSize').addEventListener('change', (e) => {
+    mediaState.size = e.target.value;
+    updateMediaTip();
+  });
+  $('mediaSteps').addEventListener('change', (e) => {
+    mediaState.steps = Number(e.target.value) || 0;
+    updateMediaTip();
+  });
+  $('mediaExtra').addEventListener('change', (e) => {
+    const v = Number(e.target.value) || 1;
+    if (mediaState.kind === 'video' && mediaState.model === 'storyboard') mediaState.frames = v;
+    else if (mediaState.kind === 'video') mediaState.duration = v;
+    else mediaState.count = v;
+    updateMediaTip();
+  });
+  $('mediaPrompt').addEventListener('input', updateMediaTip);
+  $('mediaPrompt').addEventListener('keydown', (e) => {
+    // Ctrl/Cmd + Enter 直接生成：切图要快
+    if (e.key === 'Enter' && (e.ctrlKey || e.metaKey)) {
+      e.preventDefault();
+      startMedia();
+    }
+  });
+
   // 辩论模式
   $('btnDebate').addEventListener('click', openDebateModal);
   $('btnDebateHint').addEventListener('click', openDebateModal);
@@ -2509,6 +3274,7 @@ async function bootstrap() {
   });
 
   $('btnClear').addEventListener('click', () => {
+    if (mediaState.active) exitMediaStage();
     if (debateState.active) exitDebate();
     if (!$('pkStage').classList.contains('hidden')) exitPK();
     if (state.streaming) stopStreaming();

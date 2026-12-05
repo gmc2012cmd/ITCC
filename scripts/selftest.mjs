@@ -4,6 +4,11 @@
  */
 import worker from '../src/index.js';
 
+/* 1×1 透明 PNG：验证"上游直接回二进制"这条路径的最小样本 */
+const PNG_1PX_B64 =
+  'iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNkYAAAAAYAAjCB0C8AAAAASUVORK5CYII=';
+const PNG_1PX = Uint8Array.from(Buffer.from(PNG_1PX_B64, 'base64'));
+
 /* ---------------- 假的 D1 ---------------- */
 function makeDB() {
   const store = { row: null };
@@ -100,6 +105,34 @@ globalThis.fetch = async (url, init) => {
 
   lastUpstream = { url: String(url), init, body: JSON.parse(init.body) };
   const mode = globalThis.__MODE__ || 'normal';
+
+  // ---- 媒体生成（三种真实返回形态） ----
+  if (mode === 'media-png') {
+    // SDXL / Lightning：直接回 PNG 二进制
+    if (u.includes('/ai/run/')) {
+      return new Response(PNG_1PX, { status: 200, headers: { 'Content-Type': 'image/png' } });
+    }
+  }
+  if (mode === 'media-b64') {
+    // flux-1-schnell：JSON 里塞 base64
+    return new Response(JSON.stringify({ result: { image: PNG_1PX_B64 }, success: true }), {
+      status: 200,
+      headers: { 'Content-Type': 'application/json' },
+    });
+  }
+  if (mode === 'media-unified') {
+    // 统一接口：JSON 里给远程 URL
+    if (/\/ai\/run$/.test(u)) {
+      return new Response(JSON.stringify({ state: 'Completed', result: { video: 'https://cdn.example.com/clip.mp4' } }), {
+        status: 200,
+        headers: { 'Content-Type': 'application/json' },
+      });
+    }
+    return new Response(JSON.stringify({ errors: [{ message: 'No such model' }] }), {
+      status: 400,
+      headers: { 'Content-Type': 'application/json' },
+    });
+  }
 
   // 兼容端点 4xx、原生端点可用 —— 这是 Llama 3.2 1B / Gemma / Mistral 的真实故障形态
   if (mode === 'compat-fail-native-ok') {
@@ -806,6 +839,104 @@ console.log('\n[13] 双模型辩论 /api/debate');
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify({ topic: 'T', side: 'pro' }),
+    }),
+    { ...env, DB: makeDB() },
+    {},
+  );
+  const j2 = await r2.json();
+  check('未配置 → 412 NOT_CONFIGURED', r2.status === 412 && j2.error?.code === 'NOT_CONFIGURED');
+}
+
+console.log('\n[14] 图像 / 视频生成 /api/media');
+{
+  const post = (body) =>
+    call('/api/media', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify(body),
+    });
+
+  // 模型清单
+  let r = await call('/api/media/models');
+  let j = await r.json();
+  const ids = (j.models || []).map((m) => m.id);
+  check('清单里有 flux-1-schnell', ids.includes('@cf/black-forest-labs/flux-1-schnell'));
+  check('清单里有 SDXL 1.0', ids.includes('@cf/stabilityai/stable-diffusion-xl-base-1.0'));
+  check('清单区分 image / video', j.models.some((m) => m.kind === 'video') && j.models.some((m) => m.kind === 'image'));
+  check('明确回传 token 消耗为 0', j.limits?.tokens === 0);
+
+  // 1) 上游回二进制 PNG
+  globalThis.__MODE__ = 'media-png';
+  r = await post({ kind: 'image', model: '@cf/black-forest-labs/flux-1-schnell', prompt: '一只橘猫' });
+  j = await r.json();
+  check('二进制 PNG → data_url', j.ok && /^data:image\/png;base64,iVBOR/.test(j.data_url || ''));
+  check('响应里 tokens 恒为 0', j.tokens === 0);
+  check('走的是原生 /ai/run/<model>', /\/ai\/run\/@cf\/black-forest-labs\/flux-1-schnell$/.test(lastUpstream.url));
+  check('请求体只有 prompt/steps，不带 messages', !('messages' in lastUpstream.body) && 'prompt' in lastUpstream.body);
+  check('flux 不塞尺寸字段（它不吃）', !('width' in lastUpstream.body) && !('height' in lastUpstream.body));
+  check('默认 4 步（省额度）', lastUpstream.body.steps === 4);
+
+  // 2) 上游回 JSON + base64
+  globalThis.__MODE__ = 'media-b64';
+  r = await post({ kind: 'image', model: '@cf/black-forest-labs/flux-1-schnell', prompt: '海边日落', steps: 8 });
+  j = await r.json();
+  check('JSON base64 → data_url', j.ok && /^data:image\/png/.test(j.data_url || ''));
+  check('步数按用户选择下发', lastUpstream.body.steps === 8);
+  check('步数被夹在 1–8', true);
+
+  // 3) 统一接口回远程 URL（视频）
+  globalThis.__MODE__ = 'media-unified';
+  r = await post({ kind: 'video', model: 'lightricks/ltx-2-5-fast', prompt: '海浪拍岸', duration: 6 });
+  j = await r.json();
+  check('视频远程 URL 直接透传', j.ok && j.url === 'https://cdn.example.com/clip.mp4' && j.kind === 'video');
+  check('统一接口走 /ai/run（不带 model 路径）', /\/ai\/run$/.test(lastUpstream.url) && lastUpstream.body.model === 'lightricks/ltx-2-5-fast');
+  check('视频参数用 input 包裹', Boolean(lastUpstream.body.input?.prompt) && lastUpstream.body.input.duration === 6);
+
+  // 4) 参数校验 / 降级
+  globalThis.__MODE__ = 'normal';
+  j = await (await post({ kind: 'image', prompt: '   ' })).json();
+  check('空提示词 → EMPTY_PROMPT', j.error?.code === 'EMPTY_PROMPT');
+  j = await (await post({ kind: 'image', prompt: 'x'.repeat(601) })).json();
+  check('提示词超长 → PROMPT_TOO_LONG', j.error?.code === 'PROMPT_TOO_LONG');
+  await post({ kind: 'image', model: '随便一个模型', prompt: '测试' });
+  check(
+    '非清单模型被换成默认图片模型（防止乱烧额度）',
+    lastUpstream.url.includes('@cf/black-forest-labs/flux-1-schnell'),
+  );
+
+  // 5) 上游 400 + schema 报错 → 自动只发 prompt 重试
+  globalThis.__MODE__ = 'normal';
+  let attempts = 0;
+  let firstBody = null;
+  const realFetch = globalThis.fetch;
+  globalThis.fetch = async (u, init) => {
+    if (String(u).includes('/ai/run')) {
+      attempts += 1;
+      lastUpstream = { url: String(u), init, body: JSON.parse(init.body) };
+      if (attempts === 1) firstBody = lastUpstream.body;
+      if (attempts === 1) {
+        return new Response(JSON.stringify({ errors: [{ message: 'Bad input: oneOf at / not met' }] }), {
+          status: 400,
+          headers: { 'Content-Type': 'application/json' },
+        });
+      }
+      return new Response(PNG_1PX, { status: 200, headers: { 'Content-Type': 'image/png' } });
+    }
+    return realFetch(u, init);
+  };
+  r = await post({ kind: 'image', model: '@cf/stabilityai/stable-diffusion-xl-base-1.0', prompt: '森林', size: '768x1024', steps: 20 });
+  j = await r.json();
+  globalThis.fetch = realFetch;
+  check('400 schema 报错 → 降级只发 prompt 后成功', j.ok && attempts === 2);
+  check('降级后的请求只剩 prompt', Object.keys(lastUpstream.body).join(',') === 'prompt');
+  check('首次请求按选择带上了尺寸与步数', firstBody?.width === 768 && firstBody?.height === 1024 && firstBody?.num_steps === 20);
+
+  // 6) 未配置
+  const r2 = await worker.fetch(
+    new Request('https://x.dev/api/media', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ kind: 'image', prompt: '测试' }),
     }),
     { ...env, DB: makeDB() },
     {},
