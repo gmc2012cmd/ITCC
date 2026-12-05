@@ -1,14 +1,12 @@
 @echo off
 chcp 65001 >nul
-title 一键强制覆盖 GitHub 仓库 (最终版)
+title 一键保存并部署上线
 
 echo ====================================================
-echo 正在配置 Git 身份信息...
-:: 在这里设置你的用户名和邮箱（随便填一个就行，只是用来做个标记）
-git config --global user.name "shaohuimei"
-git config --global user.email "shaohuimei@example.com"
+echo 正在同步代码到 GitHub...
+echo ====================================================
 
-echo 正在清理本地缓存并创建 .gitignore 过滤规则...
+:: 1. 自动生成 .gitignore 防止垃圾文件上传
 (
 echo node_modules/
 echo .workbuddy/
@@ -16,32 +14,29 @@ echo .wrangler/
 echo .DS_Store
 ) > .gitignore
 
-:: 清理可能残留的 git 缓存
-if exist ".git" (
-    rmdir /s /q ".git"
+:: 2. 检查是否已初始化 git
+if not exist ".git" (
+    git init
+    git remote add origin https://github.com/gmc2012cmd/ITCC.git
+    git branch -M main
 )
 
-:: 初始化并绑定远程仓库
-git init >nul
-git remote add origin https://github.com/gmc2012cmd/ITCC.git
-
-echo 正在提交文件...
+:: 3. 保存并推送（保留历史记录）
 git add .
-git commit -m "部署: 全新 AI 聊天应用 (已忽略 node_modules)"
-git branch -M main
+git commit -m "更新: 代码变动自动保存"
+git push -u origin main
 
 echo.
-echo 正在强制推送代码到 GitHub...
-git push -f origin main
+echo ====================================================
+echo 正在部署到 Cloudflare 线上环境...
+echo ====================================================
 
-if %errorlevel% equ 0 (
-    echo.
-    echo ====================================================
-    echo 部署成功！GitHub 上的旧文件已被彻底覆盖。
-    echo 刷新网页即可查看干净的仓库。
-    echo ====================================================
-) else (
-    echo.
-    echo [错误] 推送失败！如果提示需要登录，请在弹出的窗口登录你的 GitHub 账号。
-)
+:: 4. 发布到线上网站
+call npx wrangler deploy
+
+echo.
+echo ====================================================
+echo 🎉 全部完成！GitHub 已同步，线上网站已更新。
+echo 快去 https://home.itcc.dpdns.org 看看吧！
+echo ====================================================
 pause

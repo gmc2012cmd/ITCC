@@ -1,5 +1,5 @@
 #:schema node_modules/wrangler/config-schema.json
-name = "ITCC"
+name = "itcc"
 main = "src/index.js"
 compatibility_date = "2025-06-01"
 
@@ -30,6 +30,10 @@ database_id = "18b2dd72-2866-49db-8ea0-6b099cf5739d"
 MAX_INPUT_CHARS = "4000"
 # 单次回复最大 token 数（调小可省额度）
 MAX_OUTPUT_TOKENS = "1024"
+# 上下文：最多回带几轮（1 轮 = 1 问 + 1 答）；前端只能调小不能突破
+MAX_CONTEXT_ROUNDS = "8"
+# 上下文：历史消息总字数预算，超出从最旧的开始丢
+MAX_CONTEXT_CHARS = "6000"
 
 # 日志（可选，排查 401/429 时很有用）
 [observability]

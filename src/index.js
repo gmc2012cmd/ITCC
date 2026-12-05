@@ -5,7 +5,7 @@
  *    GET  /api/models   模型列表
  *    GET  /api/config   配置状态（Token 打码）
  *    POST /api/config   保存 Account ID + API Token 到 D1
- *    POST /api/chat     无记忆对话，SSE 流式转发
+ *    POST /api/chat     对话（可选携带最近 N 轮上下文），SSE 流式转发
  *  绑定：env.DB (D1) / env.ASSETS (静态资源)
  * ============================================================
  */
@@ -38,12 +38,14 @@ const MODELS = [
 
 const DEFAULT_MODEL = MODELS[0].id;
 
-// 无记忆对话：每次请求只带 系统提示 + 当前这一句
+// 系统提示恒为第一条；上下文轮数由 context_rounds 控制（0 = 无记忆）
 const SYSTEM_PROMPT =
   '你是一个专业、简洁的中文 AI 助手。回答使用 Markdown 排版，代码放在带语言标注的代码块中。不确定的信息请直接说明不确定，不要编造。';
 
 const DEFAULT_MAX_INPUT = 4000;
 const DEFAULT_MAX_OUTPUT = 1024;
+const DEFAULT_MAX_ROUNDS = 8; // 最多回带几轮（1 轮 = 1 问 + 1 答），与前端选择器上限一致
+const DEFAULT_MAX_CONTEXT_CHARS = 6000; // 历史消息总字数预算，超出就从最旧的开始丢
 
 /* ------------------------------ 入口 ------------------------------ */
 
@@ -227,6 +229,71 @@ function aiEndpoint(accountId) {
   return `https://api.cloudflare.com/client/v4/accounts/${accountId}/ai/v1/chat/completions`;
 }
 
+function toInt(value, fallback, min, max) {
+  const n = Number(value);
+  if (!Number.isFinite(n)) return fallback;
+  return Math.min(Math.max(Math.trunc(n), min), max);
+}
+
+/**
+ * 裁剪历史上下文。
+ * 规则：
+ *   1. 只接受 user / assistant 两种角色（system、tool 一律丢弃，防止被注入提权）
+ *   2. 必须从 user 开始，孤立的首尾 assistant 会被去掉
+ *   3. 先按轮数切最近 N 轮，再按字数预算从最新往前累加
+ *   4. 单条消息超长直接截断，避免一条就吃光预算
+ * 返回 { messages, rounds, chars, trimmed }
+ */
+function buildContext(history, maxRounds, budget) {
+  if (!Array.isArray(history) || maxRounds <= 0 || budget <= 0) {
+    return { messages: [], rounds: 0, chars: 0, trimmed: false };
+  }
+
+  const perMsgCap = Math.min(2000, budget);
+  // 先按条数截断，避免用户传超大数组
+  const raw = history.slice(-Math.min(history.length, maxRounds * 2 + 4));
+
+  let arr = raw
+    .filter((m) => m && (m.role === 'user' || m.role === 'assistant'))
+    .map((m) => ({ role: m.role, content: String(m.content ?? '').trim() }))
+    .filter((m) => m.content)
+    .map((m) => ({ role: m.role, content: m.content.slice(0, perMsgCap) }));
+
+  // 丢开头连续的 assistant（没有对应提问的回答没有意义）
+  while (arr.length && arr[0].role !== 'user') arr.shift();
+
+  const countBeforeTrim = arr.length;
+  let trimmed = false;
+
+  // 轮数上限
+  const maxMsgs = maxRounds * 2;
+  if (arr.length > maxMsgs) {
+    arr = arr.slice(-maxMsgs);
+    while (arr.length && arr[0].role !== 'user') arr.shift();
+    trimmed = true;
+  }
+
+  // 字数预算：从最新往回累加，保证"最近的对话"一定在
+  let chars = 0;
+  const kept = [];
+  for (let i = arr.length - 1; i >= 0; i--) {
+    const len = arr[i].content.length;
+    if (chars + len > budget) break;
+    chars += len;
+    kept.unshift(arr[i]);
+  }
+  while (kept.length && kept[0].role !== 'user') kept.shift();
+
+  if (kept.length < arr.length || countBeforeTrim > arr.length) trimmed = true;
+
+  return {
+    messages: kept,
+    rounds: kept.filter((m) => m.role === 'assistant').length,
+    chars,
+    trimmed,
+  };
+}
+
 async function chat(request, env) {
   /* 1. 入参校验 */
   let body;
@@ -263,16 +330,35 @@ async function chat(request, env) {
     );
   }
 
-  /* 3. 组装上游请求 —— 注意：不带任何历史消息 */
+  /* 3. 组装上游请求 —— 上下文可选，服务端负责裁剪 */
+  const maxRounds = toInt(env.MAX_CONTEXT_ROUNDS, DEFAULT_MAX_ROUNDS, 0, 20);
+  const budget = toInt(env.MAX_CONTEXT_CHARS, DEFAULT_MAX_CONTEXT_CHARS, 0, 32000);
+  // 前端可以"少带"，但不能超过服务端上限
+  const askedRounds = toInt(body?.context_rounds, maxRounds, 0, maxRounds);
+
+  const ctx = buildContext(body?.history, askedRounds, budget);
+
   const payload = {
     model,
     messages: [
       { role: 'system', content: SYSTEM_PROMPT },
+      ...ctx.messages,
       { role: 'user', content: message },
     ],
     stream: true,
     temperature: 0.7,
     max_tokens: Number(env.MAX_OUTPUT_TOKENS) || DEFAULT_MAX_OUTPUT,
+  };
+
+  // 回给前端的上下文信息（让界面能显示"已带 N 轮"）
+  const meta = {
+    context: {
+      enabled: askedRounds > 0,
+      rounds: ctx.rounds,
+      chars: ctx.chars,
+      trimmed: ctx.trimmed,
+      limit_rounds: askedRounds,
+    },
   };
 
   let upstream = await callUpstream(cfg, payload);
@@ -294,8 +380,8 @@ async function chat(request, env) {
     return json(request, { ok: false, error: info }, info.status);
   }
 
-  /* 5. 归一化 SSE：前端只认 {delta} / {usage} / {done} / {error} */
-  return new Response(pipeSSE(upstream.body), {
+  /* 5. 归一化 SSE：前端只认 {context} / {delta} / {usage} / {done} / {error} */
+  return new Response(pipeSSE(upstream.body, meta), {
     status: 200,
     headers: {
       'Content-Type': 'text/event-stream; charset=utf-8',
@@ -321,12 +407,13 @@ function callUpstream(cfg, payload) {
 
 /**
  * 把上游的 SSE（OpenAI 兼容格式 / Cloudflare 原生格式）统一成
+ *   data: {"context":{...}} 本次携带的上下文概况（仅首帧）
  *   data: {"delta":"..."}  增量文本
  *   data: {"usage":{...}}  用量
  *   data: {"error":{...}}  流中错误
  *   data: {"done":true}    结束
  */
-function pipeSSE(upstreamBody) {
+function pipeSSE(upstreamBody, meta) {
   const encoder = new TextEncoder();
   const decoder = new TextDecoder();
 
@@ -334,6 +421,9 @@ function pipeSSE(upstreamBody) {
     async start(controller) {
       const send = (obj) =>
         controller.enqueue(encoder.encode(`data: ${JSON.stringify(obj)}\n\n`));
+
+      // 先把上下文概况推给前端，界面可以立刻显示"已带 N 轮"
+      if (meta) send(meta);
 
       const reader = upstreamBody.getReader();
       let buffer = '';
@@ -463,7 +553,11 @@ function translateUpstreamError(status, rawText) {
 
   // 上下文 / 输出长度超限
   if (/max_tokens|max_output_tokens|context_length|context window|too many tokens|prompt is too long/.test(text)) {
-    return wrap('MAX_TOKENS', '内容超出模型上限（MAX_TOKENS）。请缩短问题或点"新对话"后重试。', 413);
+    return wrap(
+      'MAX_TOKENS',
+      '内容超出模型上限（MAX_TOKENS）。请缩短问题、把上下文轮数调小，或点"新对话"后重试。',
+      413,
+    );
   }
   // 额度 / 余额 / 免费额度用尽
   if (/insufficient|quota|balance|credit|payment|billing|exceeded.*(limit|quota)|neuron|free allocation|rate limit.*daily/.test(text)) {

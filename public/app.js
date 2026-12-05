@@ -13,7 +13,17 @@ const LS = {
   history: 'cfchat.history',
   model: 'cfchat.model',
   admin: 'cfchat.admin',
+  context: 'cfchat.context', // 上下文轮数
 };
+
+// 0 = 无记忆；数值需与后端 MAX_CONTEXT_ROUNDS 上限配合（超出会被服务端压回）
+const CTX_OPTIONS = [
+  { v: 0, label: '关闭（无记忆）', hint: '每次请求完全独立，最省额度' },
+  { v: 2, label: '2 轮', hint: '轻量，够接住上下文语气' },
+  { v: 4, label: '4 轮', hint: '推荐，日常多轮对话' },
+  { v: 6, label: '6 轮', hint: '需要连续追问时用' },
+  { v: 8, label: '8 轮', hint: '长上下文，消耗更多 token' },
+];
 
 const state = {
   models: [],
@@ -23,6 +33,7 @@ const state = {
   streaming: false,
   controller: null,
   session: 0, // 用于丢弃"清空对话"之后才回来的旧请求结果
+  contextRounds: 4,
 };
 
 const ICON_SEND = `<svg class="h-[18px] w-[18px]" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M12 19V5M5 12l7-7 7 7"/></svg>`;
@@ -319,6 +330,67 @@ function createAssistantMessage(model) {
   };
 }
 
+/* ============================ 上下文控制 ============================ */
+
+/** 取最近 N 轮历史（1 轮 = 1 问 + 1 答），并保证从 user 开始 */
+function buildContextPayload(rounds) {
+  if (!rounds) return [];
+  const msgs = state.history.slice(-(rounds * 2));
+  while (msgs.length && msgs[0].role !== 'user') msgs.shift();
+  return msgs
+    .filter((m) => (m.role === 'user' || m.role === 'assistant') && m.content)
+    .map((m) => ({ role: m.role, content: m.content }));
+}
+
+function ctxLabelText() {
+  return state.contextRounds > 0 ? `上下文 ${state.contextRounds} 轮` : '无记忆';
+}
+
+function renderContextMenu() {
+  const menu = $('ctxMenu');
+  menu.innerHTML = CTX_OPTIONS.map((o) => {
+    const active = state.contextRounds === o.v;
+    return `<button type="button" data-ctx="${o.v}"
+      class="flex w-full items-start gap-2 rounded-lg px-2.5 py-2 text-left transition hover:bg-slate-50">
+      <span class="mt-0.5 grid h-4 w-4 shrink-0 place-items-center rounded-full border ${active ? 'border-brand-600 bg-brand-600' : 'border-slate-300'}">
+        ${active ? '<svg class="h-2.5 w-2.5 text-white" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="4" stroke-linecap="round" stroke-linejoin="round"><path d="m5 13 4 4L19 7"/></svg>' : ''}
+      </span>
+      <span class="min-w-0">
+        <span class="block text-[12px] font-medium text-ink">${o.label}</span>
+        <span class="block text-[10.5px] text-ink-mute">${o.hint}</span>
+      </span>
+    </button>`;
+  }).join('');
+
+  menu.querySelectorAll('[data-ctx]').forEach((btn) =>
+    btn.addEventListener('click', () => {
+      state.contextRounds = Number(btn.dataset.ctx);
+      localStorage.setItem(LS.context, String(state.contextRounds));
+      updateContextUI();
+      menu.classList.add('hidden');
+      toast(
+        state.contextRounds > 0
+          ? `已开启：每次携带最近 ${state.contextRounds} 轮对话`
+          : '已切换为无记忆模式（每次请求独立）',
+        'info',
+      );
+    }),
+  );
+}
+
+function updateContextUI() {
+  const on = state.contextRounds > 0;
+  $('ctxLabel').textContent = ctxLabelText();
+  // 用内联样式，避免 Tailwind 类名覆盖顺序不确定
+  $('ctxBtn').style.color = on ? '#4338ca' : '';
+  $('ctxBtn').style.borderColor = on ? '#c7d2fe' : '';
+  $('ctxBtn').style.background = on ? '#eef2ff' : '';
+  $('ctxHint').textContent = on
+    ? `每次请求附带最近 ${state.contextRounds} 轮对话`
+    : '关闭后每次请求互不影响';
+  renderContextMenu();
+}
+
 /* ============================ 发送流程 ============================ */
 
 async function send(rawText) {
@@ -335,6 +407,9 @@ async function send(rawText) {
   $('input').value = '';
   $('input').style.height = 'auto';
 
+  // 先按当前轮数取好上下文，再把自己这句存进历史（否则会重复带上自己）
+  const history = buildContextPayload(state.contextRounds);
+
   state.history.push({ role: 'user', content: text });
   persist();
   renderUserMessage(text);
@@ -348,12 +423,18 @@ async function send(rawText) {
 
   let usage = null;
   let notice = '';
+  let ctxInfo = null;
 
   try {
     const res = await fetch('/api/chat', {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({ message: text, model: state.model }),
+      body: JSON.stringify({
+        message: text,
+        model: state.model,
+        history,
+        context_rounds: state.contextRounds,
+      }),
       signal: controller.signal,
     });
 
@@ -417,6 +498,15 @@ async function send(rawText) {
           setBusy(false);
           setStatus('就绪');
           return;
+        }
+        if (obj.context) {
+          // 服务端裁剪后的实际情况，比前端自己算的可信
+          ctxInfo = obj.context;
+          const badge = ctxInfo.enabled ? `上下文 ${ctxInfo.rounds} 轮` : '无记忆';
+          bubble.setMeta(
+            `<span class="rounded bg-slate-100 px-1.5 py-0.5 text-ink-soft">${badge}${ctxInfo.trimmed ? ' · 已裁剪' : ''}</span>`,
+          );
+          if (ctxInfo.enabled) setStatus(`生成中…（上下文 ${ctxInfo.rounds} 轮）`);
         }
         if (obj.delta) {
           answer += obj.delta;
@@ -710,6 +800,12 @@ async function bootstrap() {
   renderSuggestions();
   loadHistory();
 
+  // 上下文轮数偏好
+  const savedCtx = localStorage.getItem(LS.context);
+  const ctxNum = Number(savedCtx);
+  state.contextRounds = savedCtx === null || !CTX_OPTIONS.some((o) => o.v === ctxNum) ? 4 : ctxNum;
+  updateContextUI();
+
   // 模型列表
   try {
     const res = await fetch('/api/models');
@@ -736,6 +832,14 @@ async function bootstrap() {
   backdrop().addEventListener('click', closeSettings);
   $('configForm').addEventListener('submit', saveConfig);
   $('accountId').addEventListener('input', updateEndpointPreview);
+
+  // 上下文下拉
+  $('ctxBtn').addEventListener('click', (e) => {
+    e.stopPropagation();
+    $('ctxMenu').classList.toggle('hidden');
+  });
+  $('ctxMenu').addEventListener('click', (e) => e.stopPropagation());
+  document.addEventListener('click', () => $('ctxMenu').classList.add('hidden'));
 
   $('btnEye').addEventListener('click', () => {
     const inp = $('apiToken');
@@ -772,9 +876,12 @@ async function bootstrap() {
     input.style.height = Math.min(input.scrollHeight, window.innerHeight * 0.4) + 'px';
   });
 
-  // 抽屉 Esc 关闭
+  // 抽屉 / 上下文菜单 Esc 关闭
   document.addEventListener('keydown', (e) => {
-    if (e.key === 'Escape') closeSettings();
+    if (e.key === 'Escape') {
+      closeSettings();
+      $('ctxMenu').classList.add('hidden');
+    }
   });
 
   input.focus();
