@@ -233,7 +233,10 @@
             <svg class="h-4 w-4" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round"><path d="M2 12s3.6-7 10-7 10 7 10 7-3.6 7-10 7-10-7-10-7Z"/><circle cx="12" cy="12" r="2.6"/></svg>
           </button>
         </div>
-        <p id="tokenHint" class="mt-1.5 text-[11.5px] text-ink-mute">建议创建仅含 "Workers AI: Read"（或 Edit）权限的 Token，泄漏风险最小。</p>
+        <p id="tokenHint" class="mt-1.5 text-[11.5px] leading-relaxed text-ink-mute">
+          聊天需要 <span class="font-mono">Workers AI</span> 权限；要看「剩余额度」还需额外勾选
+          <span class="font-mono">Account Analytics: Read</span>。建议两个一起开，泄漏风险仍很小。
+        </p>
       </div>
 
       <!-- 代理地址预览 -->
