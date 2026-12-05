@@ -43,7 +43,7 @@ npx wrangler deploy
 ```bash
 npx wrangler d1 execute ai_chat_db --local --file=./schema.sql
 npm run dev          # http://localhost:8787
-node scripts/selftest.mjs   # 纯逻辑自测，46 项
+node scripts/selftest.mjs   # 纯逻辑自测，55 项
 ```
 
 ### 可选：给配置页加把锁
@@ -139,19 +139,21 @@ https://api.cloudflare.com/client/v4/accounts/{account_id}/ai/v1/chat/completion
 
 上下文裁剪在 Worker 里做，规则见 `buildContext()`：按轮数切最近 N 轮 → 按字数预算从最新往回累加 → 保证以 `user` 开头 → 单条超 2000 字截断。前端多要也压回 `MAX_CONTEXT_ROUNDS`，改 `context_rounds: 0` 就是纯无记忆。
 
-返回的 SSE 已经归一化，前端只需要认 5 种帧：
+返回的 SSE 已经归一化，前端只需要认 6 种帧：
 
 ```
 data: {"context":{"enabled":true,"rounds":4,"chars":312,"trimmed":false}}   // 首帧，本次实际带了多少
-data: {"delta":"你"}                                  // 增量文本
+data: {"reasoning":"先分析题意…"}                     // 推理模型的思考增量（gpt-oss）
+data: {"delta":"你"}                                  // 正文增量
 data: {"usage":{"prompt_tokens":12,"completion_tokens":5,"total_tokens":17}}
-data: {"done":true,"finish_reason":"stop"}            // finish_reason=length 时附带 notice 中文提示
+data: {"done":true,"finish_reason":"stop"}            // 截断/只思考不回答时附带 notice 中文提示
 data: {"error":{"code":"QUOTA_EXCEEDED","message":"...","detail":"..."}}
 ```
 
 归一化的意义：Cloudflare 的 `@cf/*` 模型有时回 OpenAI 兼容格式 `choices[0].delta.content`，
-有时回原生格式 `{response:"..."}`，Worker 两种都兼容，前端不用写两套解析。
-`context` 帧让界面能直接显示「上下文 4 轮 / 已裁剪」，而不是前端自己猜。
+有时回原生格式 `{response:"..."}`，`content` 还可能是 `[{type:"text",text:"..."}]` 数组；
+推理模型（gpt-oss）的思考走 `delta.reasoning_content`，**不解析它就会得到"空气泡"** ——
+模型把 max_tokens 全用在思考上，正文一个字都没有。Worker 把这些形态全部收敛成上面 6 种帧。
 
 ---
 
@@ -168,6 +170,7 @@ data: {"error":{"code":"QUOTA_EXCEEDED","message":"...","detail":"..."}}
 | `BAD_ACCOUNT` | 404 | Account ID 填错 | "Account ID 可能填错了…" |
 | `UPSTREAM_ERROR` | 5xx | 上游故障 | "Cloudflare 上游服务暂时异常" |
 | `STREAM_BREAK` | — | 流中途断开 | "流式连接中断了，请重试" |
+| `EMPTY_RESPONSE` | — | 上游 200 但零正文零思考 | "模型没有返回任何内容，请重试或换模型" |
 | `TOO_LONG` | 400 | 输入超 4000 字 | "输入过长，请分段提问" |
 
 另外两个细节：
@@ -180,10 +183,11 @@ data: {"error":{"code":"QUOTA_EXCEEDED","message":"...","detail":"..."}}
 
 | 变量 | 默认 | 作用 |
 |---|---|---|
-| `MAX_OUTPUT_TOKENS` | `1024` | 单次回复上限，调小最省 |
+| `MAX_OUTPUT_TOKENS` | `2048` | 单次回复上限，调小最省；**低于 1024 时推理模型很容易只剩思考没有正文** |
 | `MAX_INPUT_CHARS` | `4000` | 单次提问字数上限 |
 | `MAX_CONTEXT_ROUNDS` | `8` | 最多回带几轮；前端选择器最高 8 轮，超出被服务端压回 |
 | `MAX_CONTEXT_CHARS` | `6000` | 历史总字符预算，超出从最旧的开始丢 |
+| `REASONING_EFFORT` | `low` | 仅对 gpt-oss 生效（low/medium/high，留空=不发送）；档位越高越聪明但越吃额度 |
 
 改完 `wrangler.toml` 要重新部署才生效（双击 `update.bat` 或 `npx wrangler deploy`）。
 上下文每多一轮，token 大约多一倍本轮问答量——觉得额度紧张就把默认轮数调到 2，或者直接切「无记忆」。
@@ -213,6 +217,14 @@ export const onRequest = (ctx) => worker.fetch(ctx.request, ctx.env, ctx);
 
 **Q: 换模型后回复变差？**
 70B fp8 在免费额度下消耗更高但推理更强；日常问答用 8B，复杂任务切 70B。`gpt-oss-20b` 是均衡档。
+
+**Q: 为什么 gpt-oss 的回复是空的 / 只有一坨"思考过程"？**
+它是推理模型，思考也占 `max_tokens`。旧版卡 1024 token 时，一道长题目光思考就烧完额度，正文为空 —— 界面表现为只有一个头像的空气泡。
+现在做了三件事：思考流单独走 `reasoning` 帧并渲染成可折叠的「思考过程」；`MAX_OUTPUT_TOKENS` 默认提到 2048；给 gpt-oss 自动带 `reasoning_effort: low`。
+如果仍出现这种情况，把 `MAX_OUTPUT_TOKENS` 调到 4096，或直接换 Llama 3.3 70B —— 长题写代码它更稳。
+
+**Q: 长题目贴进去，用户气泡占满整屏怎么办？**
+这是 `whitespace-pre-wrap` 原样显示你的输入，`max-w-[85%]` 已经限宽。只是内容太长，滚动看即可，不是渲染问题。
 
 **Q: 报 429/额度不足但控制台看起来没用多少？**
 Workers AI 免费额度按 Neurons 计，70B 模型消耗远高于 8B。可在控制台 Workers AI 页面看当日用量；代码里 `MAX_OUTPUT_TOKENS` 也是主要开关。

@@ -28,12 +28,15 @@ database_id = "18b2dd72-2866-49db-8ea0-6b099cf5739d"
 [vars]
 # 单次请求允许的最大输入字符数
 MAX_INPUT_CHARS = "4000"
-# 单次回复最大 token 数（调小可省额度）
-MAX_OUTPUT_TOKENS = "1024"
+# 单次回复最大 token 数（调小可省额度；推理模型建议 ≥2048）
+MAX_OUTPUT_TOKENS = "2048"
 # 上下文：最多回带几轮（1 轮 = 1 问 + 1 答）；前端只能调小不能突破
 MAX_CONTEXT_ROUNDS = "8"
 # 上下文：历史消息总字数预算，超出从最旧的开始丢
 MAX_CONTEXT_CHARS = "6000"
+# gpt-oss 等推理模型的思考档位：low / medium / high（留空 = 不发送该参数）
+# 档位越高越聪明，但会吃掉 max_tokens，容易只剩思考没有正文
+REASONING_EFFORT = "low"
 
 # 日志（可选，排查 401/429 时很有用）
 [observability]

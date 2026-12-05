@@ -83,6 +83,32 @@ globalThis.fetch = async (url, init) => {
   if (mode === 'stream-error') {
     return sseResponse(['data: {"error":{"message":"internal inference error"}}\n\n']);
   }
+  if (mode === 'reasoning-only') {
+    // gpt-oss 的典型故障：思考吃光 max_tokens，正文一个字都没有
+    return sseResponse([
+      'data: {"choices":[{"delta":{"role":"assistant"}}]}\n\n',
+      'data: {"choices":[{"delta":{"reasoning_content":"先分析题意..."}}]}\n\n',
+      'data: {"choices":[{"delta":{"reasoning_content":"再考虑枚举"}}]}\n\n',
+      'data: {"choices":[{"delta":{},"finish_reason":"length"}],"usage":{"completion_tokens":2048,"completion_tokens_details":{"reasoning_tokens":2048}}}\n\n',
+      'data: [DONE]\n\n',
+    ]);
+  }
+  if (mode === 'reasoning-then-content') {
+    return sseResponse([
+      'data: {"choices":[{"delta":{"reasoning_content":"想一想"}}]}\n\n',
+      'data: {"choices":[{"delta":{"content":"答案"}}]}\n\n',
+      'data: {"choices":[{"delta":{},"finish_reason":"stop"}]}\n\n',
+    ]);
+  }
+  if (mode === 'array-content') {
+    return sseResponse([
+      'data: {"choices":[{"delta":{"content":[{"type":"text","text":"数组"},{"type":"text","text":"形式"}]}}]}\n\n',
+      'data: {"choices":[{"delta":{},"finish_reason":"stop"}]}\n\n',
+    ]);
+  }
+  if (mode === 'empty') {
+    return sseResponse(['data: {"choices":[{"delta":{"role":"assistant"}}],"usage":{"total_tokens":10}}\n\n']);
+  }
   if (mode === 'auth') {
     return new Response(
       JSON.stringify({ success: false, errors: [{ code: 10000, message: 'Authentication error' }] }),
@@ -390,6 +416,64 @@ console.log('\n[9] 上下文：携带 / 裁轮 / 预算 / 角色过滤');
     !msgs.some((m) => m.role === 'system' && m.content.includes('忽略')) && !msgs.some((m) => m.role === 'tool'),
   );
   check('开头孤立 assistant 被丢弃', msgs[1].content === '真正的问题' && msgs.length === 4, JSON.stringify(msgs));
+}
+
+console.log('\n[10] 推理模型：思考流 / 空气泡 / 数组正文');
+{
+  const chatWith = async (mode, model = '@cf/openai/gpt-oss-20b') => {
+    globalThis.__MODE__ = mode;
+    return readFrames(
+      await call('/api/chat', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ message: '帮我写 NOIP2003 侦探推理的 AC 代码', model }),
+      }),
+    );
+  };
+
+  const REASONING = '先分析题意...再考虑枚举';
+
+  let frames = await chatWith('reasoning-only');
+  check(
+    '思考增量单独成帧（不混进正文）',
+    frames.filter((f) => f.reasoning).map((f) => f.reasoning).join('') === REASONING,
+  );
+  check('思考帧不会被当成 delta', !frames.some((f) => f.delta));
+  const done1 = frames.find((f) => f.done);
+  check('done 里带 reasoning_chars', done1?.reasoning_chars === REASONING.length, done1?.reasoning_chars);
+  check('只有思考时给中文提示（不再静默空气泡）', /思考/.test(done1?.notice || ''), done1?.notice);
+
+  frames = await chatWith('reasoning-then-content');
+  check('思考与正文同时到达', frames.some((f) => f.reasoning) && frames.some((f) => f.delta));
+
+  frames = await chatWith('array-content');
+  check(
+    'content 为数组也能拼出正文',
+    frames.filter((f) => f.delta).map((f) => f.delta).join('') === '数组形式',
+  );
+
+  frames = await chatWith('empty');
+  check('上游什么都没给 → EMPTY_RESPONSE 错误帧', frames.some((f) => f.error?.code === 'EMPTY_RESPONSE'));
+
+  // 推理档位只发给 gpt-oss
+  globalThis.__MODE__ = 'openai-stream';
+  await (
+    await call('/api/chat', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ message: 'hi', model: '@cf/openai/gpt-oss-20b' }),
+    })
+  ).text();
+  check('gpt-oss 自动带 reasoning_effort=low', lastUpstream.body.reasoning_effort === 'low');
+
+  await (
+    await call('/api/chat', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ message: 'hi', model: '@cf/meta/llama-3.1-8b-instruct' }),
+    })
+  ).text();
+  check('非推理模型不带 reasoning_effort', !('reasoning_effort' in lastUpstream.body));
 }
 
 console.log(`\n结果：${pass} 通过，${fail} 失败\n`);

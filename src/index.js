@@ -43,7 +43,7 @@ const SYSTEM_PROMPT =
   '你是一个专业、简洁的中文 AI 助手。回答使用 Markdown 排版，代码放在带语言标注的代码块中。不确定的信息请直接说明不确定，不要编造。';
 
 const DEFAULT_MAX_INPUT = 4000;
-const DEFAULT_MAX_OUTPUT = 1024;
+const DEFAULT_MAX_OUTPUT = 2048; // 1024 对推理模型/代码生成太紧，容易只剩思考没有正文
 const DEFAULT_MAX_ROUNDS = 8; // 最多回带几轮（1 轮 = 1 问 + 1 答），与前端选择器上限一致
 const DEFAULT_MAX_CONTEXT_CHARS = 6000; // 历史消息总字数预算，超出就从最旧的开始丢
 
@@ -350,6 +350,11 @@ async function chat(request, env) {
     max_tokens: Number(env.MAX_OUTPUT_TOKENS) || DEFAULT_MAX_OUTPUT,
   };
 
+  // 推理模型（gpt-oss）默认把思考档位调低：
+  // 否则小 max_tokens 会被思维链吃光，正文为空（界面表现为"空气泡"）
+  const effort = String(env.REASONING_EFFORT ?? 'low').trim();
+  if (effort && /gpt-oss/i.test(model)) payload.reasoning_effort = effort;
+
   // 回给前端的上下文信息（让界面能显示"已带 N 轮"）
   const meta = {
     context: {
@@ -363,13 +368,19 @@ async function chat(request, env) {
 
   let upstream = await callUpstream(cfg, payload);
 
-  // 少数模型不接受 max_tokens：去掉重试一次
+  // 少数模型/端点不接受 max_tokens、reasoning_effort：去掉后重试一次
   if (upstream.status === 400) {
     const peek = await upstream.clone().text();
-    if (/max_tokens|max_output_tokens/i.test(peek)) {
+    let retry = false;
+    if (/max_tokens|max_output_tokens/i.test(peek) && 'max_tokens' in payload) {
       delete payload.max_tokens;
-      upstream = await callUpstream(cfg, payload);
+      retry = true;
     }
+    if (/reasoning_effort/i.test(peek) && 'reasoning_effort' in payload) {
+      delete payload.reasoning_effort;
+      retry = true;
+    }
+    if (retry) upstream = await callUpstream(cfg, payload);
   }
 
   /* 4. 上游报错 → 翻译成中文 */
@@ -407,11 +418,12 @@ function callUpstream(cfg, payload) {
 
 /**
  * 把上游的 SSE（OpenAI 兼容格式 / Cloudflare 原生格式）统一成
- *   data: {"context":{...}} 本次携带的上下文概况（仅首帧）
- *   data: {"delta":"..."}  增量文本
- *   data: {"usage":{...}}  用量
- *   data: {"error":{...}}  流中错误
- *   data: {"done":true}    结束
+ *   data: {"context":{...}}   本次携带的上下文概况（仅首帧）
+ *   data: {"reasoning":"..."} 推理模型的思考增量（gpt-oss 的 reasoning_content）
+ *   data: {"delta":"..."}     正文增量
+ *   data: {"usage":{...}}     用量
+ *   data: {"error":{...}}     流中错误
+ *   data: {"done":true}       结束
  */
 function pipeSSE(upstreamBody, meta) {
   const encoder = new TextEncoder();
@@ -428,60 +440,90 @@ function pipeSSE(upstreamBody, meta) {
       const reader = upstreamBody.getReader();
       let buffer = '';
       let finishReason = null;
+      let contentChars = 0;
+      let reasoningChars = 0;
+      let sampleFrame = '';
+
+      const handleLine = (rawLine) => {
+        const line = rawLine.replace(/\r$/, '').trim();
+        if (!line || line.startsWith(':')) return;
+
+        const data = line.startsWith('data:')
+          ? line.slice(5).trim()
+          : line.startsWith('{')
+            ? line // 有的上游直接吐裸 JSON
+            : null;
+        if (!data || data === '[DONE]') return;
+
+        let obj;
+        try {
+          obj = JSON.parse(data);
+        } catch {
+          return;
+        }
+        if (!sampleFrame) sampleFrame = data.slice(0, 280);
+
+        const err = pickStreamError(obj);
+        if (err) {
+          send({ error: translateUpstreamError(err.status || 500, JSON.stringify(obj)) });
+          return;
+        }
+
+        const parts = pickParts(obj);
+        if (parts.reasoning) {
+          reasoningChars += parts.reasoning.length;
+          send({ reasoning: parts.reasoning });
+        }
+        if (parts.content) {
+          contentChars += parts.content.length;
+          send({ delta: parts.content });
+        }
+
+        const fr = obj?.choices?.[0]?.finish_reason;
+        if (fr) finishReason = fr;
+        if (obj?.usage) send({ usage: obj.usage });
+      };
 
       try {
         while (true) {
           const { done, value } = await reader.read();
-          if (done) break;
+          if (done) {
+            buffer += decoder.decode(); // 冲掉解码器残留
+            if (buffer.trim()) handleLine(buffer);
+            break;
+          }
 
           buffer += decoder.decode(value, { stream: true });
 
           let idx;
           while ((idx = buffer.indexOf('\n')) !== -1) {
-            const line = buffer.slice(0, idx).replace(/\r$/, '').trim();
+            handleLine(buffer.slice(0, idx));
             buffer = buffer.slice(idx + 1);
-
-            if (!line || line.startsWith(':')) continue;
-
-            const data = line.startsWith('data:')
-              ? line.slice(5).trim()
-              : line.startsWith('{')
-                ? line // 有的上游直接吐裸 JSON
-                : null;
-            if (!data) continue;
-
-            if (data === '[DONE]') continue;
-
-            let obj;
-            try {
-              obj = JSON.parse(data);
-            } catch {
-              continue;
-            }
-
-            const err = pickStreamError(obj);
-            if (err) {
-              send({ error: translateUpstreamError(err.status || 500, JSON.stringify(obj)) });
-              continue;
-            }
-
-            const delta = pickDelta(obj);
-            if (delta) send({ delta });
-
-            const fr = obj?.choices?.[0]?.finish_reason;
-            if (fr) finishReason = fr;
-
-            if (obj?.usage) send({ usage: obj.usage });
           }
+        }
+
+        let notice;
+        if (!contentChars && reasoningChars) {
+          // 推理模型最常见的问题：思考把 max_tokens 吃光，正文一个字都没剩
+          notice = `模型把输出额度全用在思考上了（思考 ${reasoningChars} 字），没产出正式回答。已为你展开思考过程；建议调大 MAX_OUTPUT_TOKENS 或换用 Llama 3.3 70B。`;
+        } else if (!contentChars && !reasoningChars) {
+          send({
+            error: {
+              code: 'EMPTY_RESPONSE',
+              message: '模型没有返回任何内容，请重试或切换其他模型。',
+              detail: sampleFrame || '上游响应为空',
+            },
+          });
+        } else if (finishReason === 'length') {
+          notice = '回复达到长度上限被截断：可在 wrangler.toml 调大 MAX_OUTPUT_TOKENS，或让我分段输出。';
         }
 
         send({
           done: true,
           finish_reason: finishReason,
-          notice:
-            finishReason === 'length'
-              ? '回复已达到长度上限被截断，可以发送"继续"或缩小问题范围。'
-              : undefined,
+          notice,
+          chars: contentChars,
+          reasoning_chars: reasoningChars,
         });
       } catch (err) {
         console.error('[stream] broken', err?.message);
@@ -502,20 +544,43 @@ function pipeSSE(upstreamBody, meta) {
   });
 }
 
-/** 从各种上游分片里抠出增量文本 */
-function pickDelta(obj) {
-  // 1) OpenAI 兼容流
-  const choice = obj?.choices?.[0];
-  if (choice) {
-    const c = choice.delta?.content ?? choice.message?.content ?? choice.text;
-    if (typeof c === 'string') return c;
+/** 各种上游分片里的文本形态都收敛成字符串 */
+function textOf(v) {
+  if (typeof v === 'string') return v;
+  if (Array.isArray(v)) {
+    return v
+      .map((p) => (typeof p === 'string' ? p : typeof p?.text === 'string' ? p.text : ''))
+      .join('');
   }
-  // 2) Cloudflare 原生流 { response: "..." }
-  if (typeof obj?.response === 'string') return obj.response;
-  // 3) 嵌套 result
-  if (typeof obj?.result?.response === 'string') return obj.result.response;
+  if (v && typeof v.text === 'string') return v.text;
   return '';
 }
+
+/**
+ * 从各种上游分片里抠出「正文」和「思考」：
+ *   1) OpenAI 兼容流：choices[0].delta.content / .reasoning_content（gpt-oss 走后者）
+ *   2) content 可能是数组：[{type:'text', text:'...'}]
+ *   3) Cloudflare 原生流：{ response: "..." }
+ */
+function pickParts(obj) {
+  let content = '';
+  let reasoning = '';
+
+  const choice = obj?.choices?.[0];
+  if (choice) {
+    const d = choice.delta || choice.message || {};
+    content = textOf(d.content ?? choice.text);
+    reasoning = textOf(d.reasoning_content ?? d.reasoning ?? d.thinking);
+  }
+
+  if (!content && !reasoning) {
+    // Cloudflare 原生 / {result:{response}}
+    content = typeof obj?.response === 'string' ? obj.response : textOf(obj?.result?.response);
+  }
+
+  return { content, reasoning };
+}
+
 
 function pickStreamError(obj) {
   if (obj?.error) return { status: obj.error.status || 500 };

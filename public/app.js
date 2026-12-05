@@ -230,6 +230,7 @@ function createAssistantMessage(model) {
     </div>`;
   const body = wrap.querySelector('.md');
   const meta = wrap.querySelector('.meta');
+  const col = wrap.querySelector('.flex-1');
   meta.innerHTML = `<span class="rounded bg-slate-100 px-1.5 py-0.5 font-medium text-ink-soft">${escapeHtml(modelInfo(model).label)}</span>`;
   $('chatList').appendChild(wrap);
   scrollToBottom(true);
@@ -239,6 +240,25 @@ function createAssistantMessage(model) {
   let timer = null;
   let finished = false;
   let lastPaint = 0;
+
+  // 思考过程（gpt-oss 的 reasoning_content）单独放一个可折叠块
+  let think = null;
+  function ensureThink() {
+    if (think) return think;
+    const details = document.createElement('details');
+    details.open = true;
+    details.className = 'mb-2.5 rounded-xl border border-slate-200 bg-slate-50/80 px-3 py-2';
+    const summary = document.createElement('summary');
+    summary.className = 'cursor-pointer select-none text-[11.5px] font-medium text-ink-mute';
+    summary.textContent = '思考中…';
+    const box = document.createElement('div');
+    box.className =
+      'mt-1.5 max-h-52 overflow-y-auto whitespace-pre-wrap break-words font-mono text-[11.5px] leading-relaxed text-ink-mute';
+    details.append(summary, box);
+    col.insertBefore(details, body);
+    think = { details, summary, box };
+    return think;
+  }
 
   const paint = (streaming) => {
     body.innerHTML = renderMarkdown(content, streaming);
@@ -266,6 +286,18 @@ function createAssistantMessage(model) {
       queue += text;
       if (!timer) timer = setInterval(tick, 20);
     },
+    /** 思考增量：直接追加，不做打字机平滑（它本来就是"过程"，不该拖慢） */
+    pushReasoning(text) {
+      if (!text) return;
+      const t = ensureThink();
+      t.box.textContent += text;
+      t.summary.textContent = `思考中… ${t.box.textContent.length} 字`;
+      t.box.scrollTop = t.box.scrollHeight;
+      scrollToBottom();
+    },
+    hasReasoning() {
+      return Boolean(think && think.box.textContent.length);
+    },
     setMeta(html) {
       meta.insertAdjacentHTML('beforeend', html);
     },
@@ -281,6 +313,14 @@ function createAssistantMessage(model) {
       queue = '';
       body.innerHTML = renderMarkdown(content, false);
       body.classList.remove('caret');
+
+      // 思考块收口：有正文就折叠，没正文就自动展开（否则就是个空气泡）
+      if (think) {
+        const n = think.box.textContent.length;
+        think.summary.textContent = `思考过程 · ${n} 字（点击${content.trim() ? '展开' : '收起'}）`;
+        think.details.open = !content.trim();
+      }
+
       scrollToBottom();
       if (content.trim()) {
         const btn = document.createElement('button');
@@ -424,6 +464,7 @@ async function send(rawText) {
   let usage = null;
   let notice = '';
   let ctxInfo = null;
+  let thinking = false;
 
   try {
     const res = await fetch('/api/chat', {
@@ -508,6 +549,13 @@ async function send(rawText) {
           );
           if (ctxInfo.enabled) setStatus(`生成中…（上下文 ${ctxInfo.rounds} 轮）`);
         }
+        if (obj.reasoning) {
+          if (!thinking) {
+            thinking = true;
+            setStatus('思考中…');
+          }
+          bubble.pushReasoning(obj.reasoning);
+        }
         if (obj.delta) {
           answer += obj.delta;
           bubble.push(obj.delta);
@@ -525,6 +573,8 @@ async function send(rawText) {
       if (usage.prompt_tokens != null) parts.push(`输入 ${usage.prompt_tokens}`);
       if (usage.completion_tokens != null) parts.push(`输出 ${usage.completion_tokens}`);
       if (usage.total_tokens != null) parts.push(`共 ${usage.total_tokens} tokens`);
+      const rt = usage.completion_tokens_details?.reasoning_tokens;
+      if (rt) parts.push(`其中思考 ${rt}`);
       if (parts.length) bubble.setMeta(`<span class="text-ink-mute">· ${parts.join(' / ')}</span>`);
     }
     if (notice) {
