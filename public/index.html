@@ -102,6 +102,15 @@
       </div>
 
       <div class="ml-auto flex items-center gap-0.5">
+        <button id="btnDebate" title="双模型辩论"
+          class="flex h-9 items-center gap-1.5 rounded-lg px-2.5 text-[13px] font-medium text-ink-soft transition hover:bg-surface-mute hover:text-ink">
+          <svg class="h-[17px] w-[17px]" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round">
+            <path d="M3 8h11M3 8l3.2-3.2M3 8l3.2 3.2"/>
+            <path d="M21 16H10M21 16l-3.2-3.2M21 16l-3.2 3.2"/>
+          </svg>
+          <span class="hidden sm:inline">辩论</span>
+        </button>
+
         <button id="btnClear" title="新对话"
           class="flex h-9 items-center gap-1.5 rounded-lg px-2.5 text-[13px] font-medium text-ink-soft transition hover:bg-surface-mute hover:text-ink">
           <svg class="h-[17px] w-[17px]" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round">
@@ -141,12 +150,34 @@
         任选一个模型开始。对话默认带回最近几轮上下文，可随时切成无记忆。
       </p>
       <div id="suggestions" class="mt-7 grid w-full max-w-lg gap-2 sm:grid-cols-2"></div>
+      <button id="btnDebateHint" type="button"
+        class="mt-6 inline-flex items-center gap-1.5 rounded-full bg-surface-soft px-3 py-1.5 text-[12px] font-medium text-ink-soft transition hover:bg-surface-mute hover:text-ink">
+        <svg class="h-3.5 w-3.5" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
+          <path d="M3 8h11M3 8l3.2-3.2M3 8l3.2 3.2"/><path d="M21 16H10M21 16l-3.2-3.2M21 16l-3.2 3.2"/>
+        </svg>
+        让两个模型就一个辩题吵一架
+      </button>
     </div>
     <div id="chatList"></div>
+
+    <!-- ───────────── 辩论舞台 ───────────── -->
+    <section id="debateStage" class="hidden">
+      <div class="mb-5 rounded-2xl bg-surface-soft px-4 py-3.5">
+        <div class="flex items-start gap-2.5">
+          <span class="mt-0.5 shrink-0 rounded-md bg-ink px-1.5 py-0.5 text-[10.5px] font-semibold text-white">辩题</span>
+          <div class="min-w-0 flex-1">
+            <div id="debateTopicText" class="text-[14.5px] font-medium leading-relaxed text-ink"></div>
+            <div id="debateMeta" class="mt-1 text-[11.5px] leading-relaxed text-ink-mute"></div>
+          </div>
+        </div>
+      </div>
+      <div id="debateRoundsBox" class="space-y-6"></div>
+      <div id="debateFooter" class="mt-5 flex flex-wrap items-center gap-2"></div>
+    </section>
   </main>
 
   <!-- ───────────── 输入区 ───────────── -->
-  <div class="pointer-events-none fixed inset-x-0 bottom-0 z-20 bg-gradient-to-t from-surface via-surface to-transparent pb-3 pt-8">
+  <div id="composerBar" class="pointer-events-none fixed inset-x-0 bottom-0 z-20 bg-gradient-to-t from-surface via-surface to-transparent pb-3 pt-8">
     <div class="pointer-events-auto mx-auto max-w-3xl px-3 sm:px-4">
       <form id="composer"
         class="flex items-end gap-2 rounded-[26px] bg-surface px-2.5 py-2 shadow-composer transition focus-within:shadow-composer">
@@ -297,6 +328,73 @@
       <p class="mt-2.5 text-center text-[11px] text-ink-mute">Token 只写入 D1，接口返回时一律打码</p>
     </div>
   </aside>
+
+  <!-- ───────────── 辩论设置弹窗 ───────────── -->
+  <div id="debateModal" class="fixed inset-0 z-[55] hidden items-center justify-center bg-black/30 p-4 backdrop-blur-[2px]">
+    <div class="flex max-h-[88vh] w-full max-w-lg flex-col overflow-hidden rounded-2xl bg-surface shadow-pop">
+      <div class="flex items-start justify-between gap-3 border-b border-line px-5 py-4">
+        <div class="min-w-0">
+          <h2 class="text-[15px] font-semibold tracking-tight text-ink">双模型辩论</h2>
+          <p class="mt-0.5 text-[11.5px] text-ink-mute">两个模型各站一方，轮流交锋，最后裁判点评</p>
+        </div>
+        <button id="btnDebateClose" class="grid h-8 w-8 shrink-0 place-items-center rounded-lg text-ink-soft transition hover:bg-surface-mute">
+          <svg class="h-4 w-4" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round"><path d="M18 6 6 18M6 6l12 12"/></svg>
+        </button>
+      </div>
+
+      <div class="min-h-0 flex-1 space-y-4 overflow-y-auto px-5 py-4">
+        <div>
+          <label for="debateTopic" class="mb-1.5 block text-[12.5px] font-medium text-ink">辩题</label>
+          <input id="debateTopic" autocomplete="off" maxlength="160"
+            placeholder="例如：AI 应该拥有人格权吗？"
+            class="w-full rounded-xl bg-surface-soft px-3.5 py-2.5 text-[13.5px] text-ink outline-none transition placeholder:text-ink-mute focus:bg-surface focus:ring-2 focus:ring-ink/20" />
+          <div id="debatePresets" class="mt-2 flex flex-wrap gap-1.5"></div>
+        </div>
+
+        <div class="grid gap-3 sm:grid-cols-2">
+          <div>
+            <label for="debateProModel" class="mb-1.5 flex items-center gap-1.5 text-[12.5px] font-medium text-ink">
+              <span class="rounded bg-ink px-1.5 py-0.5 text-[10px] font-semibold text-white">正方</span>
+              支持辩题
+            </label>
+            <select id="debateProModel"
+              class="w-full rounded-xl bg-surface-soft px-3 py-2.5 text-[13px] text-ink outline-none transition focus:ring-2 focus:ring-ink/20"></select>
+          </div>
+          <div>
+            <label for="debateConModel" class="mb-1.5 flex items-center gap-1.5 text-[12.5px] font-medium text-ink">
+              <span class="rounded bg-surface-mute px-1.5 py-0.5 text-[10px] font-semibold text-ink ring-1 ring-line">反方</span>
+              反对辩题
+            </label>
+            <select id="debateConModel"
+              class="w-full rounded-xl bg-surface-soft px-3 py-2.5 text-[13px] text-ink outline-none transition focus:ring-2 focus:ring-ink/20"></select>
+          </div>
+        </div>
+
+        <div>
+          <label for="debateRounds" class="mb-1.5 block text-[12.5px] font-medium text-ink">每方轮数</label>
+          <select id="debateRounds"
+            class="w-full rounded-xl bg-surface-soft px-3 py-2.5 text-[13px] text-ink outline-none transition focus:ring-2 focus:ring-ink/20">
+            <option value="1">1 轮 · 快（2 次调用）</option>
+            <option value="2" selected>2 轮 · 推荐（4 次调用）</option>
+            <option value="3">3 轮 · 深（6 次调用）</option>
+          </select>
+          <p class="mt-1.5 text-[11.5px] leading-relaxed text-ink-mute">
+            结束后自动让裁判模型点评一次。每轮约 200–400 Neurons，别选太贵的模型连打 3 轮。
+          </p>
+        </div>
+      </div>
+
+      <div class="flex items-center justify-between gap-3 border-t border-line px-5 py-3.5">
+        <span id="debateEstimate" class="min-w-0 truncate text-[11px] text-ink-mute"></span>
+        <div class="flex shrink-0 items-center gap-2">
+          <button id="btnDebateCancel" type="button"
+            class="rounded-xl px-3 py-1.5 text-[12.5px] font-medium text-ink-soft transition hover:bg-surface-mute">取消</button>
+          <button id="btnDebateStart" type="button"
+            class="rounded-xl bg-ink px-3.5 py-1.5 text-[12.5px] font-medium text-white transition hover:bg-ink/80 disabled:cursor-not-allowed disabled:opacity-50">开始辩论</button>
+        </div>
+      </div>
+    </div>
+  </div>
 
   <div id="toastWrap" class="pointer-events-none fixed inset-x-0 top-4 z-[60] flex flex-col items-center gap-2 px-4"></div>
 

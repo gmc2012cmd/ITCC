@@ -737,5 +737,82 @@ console.log('\n[12] 模型可用性探测 /api/models/health');
   check('汇总可用数量正确', j.available === j.results.filter((x) => x.ok).length && j.available >= 2);
 }
 
+console.log('\n[13] 双模型辩论 /api/debate');
+{
+  globalThis.__MODE__ = 'openai-stream';
+
+  const post = (body) =>
+    call('/api/debate', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify(body),
+    });
+
+  // 第一轮立论
+  let r = await post({ topic: 'AI 应该拥有人格权吗', side: 'pro', round: 1, model: '@cf/meta/llama-3.1-8b-instruct' });
+  const frames = await readFrames(r);
+  check('辩论接口返回 SSE', (r.headers.get('content-type') || '').includes('text/event-stream'));
+  check('能收到正文增量', frames.some((f) => f.delta));
+  let msgs = lastUpstream.body.messages;
+  check('只有 system + user 两条（schema 最稳）', msgs.length === 2 && msgs[0].role === 'system' && msgs[1].role === 'user');
+  check('system 里带上辩题', msgs[0].content.includes('AI 应该拥有人格权吗'));
+  check('system 里写明正方的立场是支持', /支持/.test(msgs[0].content) && /正方/.test(msgs[0].content));
+  check('第一条 user 要求立论', /请立论/.test(msgs[1].content));
+  check('辩论默认温度更高（有火气）', lastUpstream.body.temperature >= 0.8);
+
+  // 第二轮：带交锋记录
+  r = await post({
+    topic: '远程办公利大于弊吗',
+    side: 'con',
+    round: 2,
+    model: '@cf/meta/llama-3.1-8b-instruct',
+    transcript: [
+      { side: 'pro', round: 1, content: '我方认为效率更高' },
+      { side: 'con', round: 1, content: '我方认为协作会变差' },
+    ],
+  });
+  await readFrames(r);
+  msgs = lastUpstream.body.messages;
+  check('反方视角下，自己的旧发言标「你」', /你（反方）·第1轮】我方认为协作会变差/.test(msgs[1].content));
+  check('对方发言保留原标签', /【正方·第1轮】我方认为效率更高/.test(msgs[1].content));
+  check('轮次提示写明第 2 轮', /第 2 轮/.test(msgs[1].content));
+
+  // 裁判
+  r = await post({
+    mode: 'judge',
+    topic: '远程办公利大于弊吗',
+    model: '@cf/meta/llama-3.1-8b-instruct',
+    transcript: [
+      { side: 'pro', round: 1, content: 'A' },
+      { side: 'con', round: 1, content: 'B' },
+    ],
+  });
+  await readFrames(r);
+  msgs = lastUpstream.body.messages;
+  check('裁判提示要求给出判定', /判定/.test(msgs[1].content));
+  check('裁判要求列出双方漏洞', /漏洞/.test(msgs[1].content));
+  check('裁判温度更低（更冷静）', lastUpstream.body.temperature <= 0.5);
+
+  // 参数校验
+  let j = await (await post({ side: 'pro' })).json();
+  check('缺辩题 → EMPTY_TOPIC', j.error?.code === 'EMPTY_TOPIC');
+  j = await (await post({ topic: 'T', mode: 'judge', transcript: [] })).json();
+  check('记录不足 → NO_CONTENT', j.error?.code === 'NO_CONTENT');
+  j = await (await post({ topic: 'x'.repeat(200), side: 'pro' })).json();
+  check('辩题过长 → TOPIC_TOO_LONG', j.error?.code === 'TOPIC_TOO_LONG');
+
+  const r2 = await worker.fetch(
+    new Request('https://x.dev/api/debate', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ topic: 'T', side: 'pro' }),
+    }),
+    { ...env, DB: makeDB() },
+    {},
+  );
+  const j2 = await r2.json();
+  check('未配置 → 412 NOT_CONFIGURED', r2.status === 412 && j2.error?.code === 'NOT_CONFIGURED');
+}
+
 console.log(`\n结果：${pass} 通过，${fail} 失败\n`);
 process.exit(fail ? 1 : 0);

@@ -227,6 +227,9 @@ export default {
       if (url.pathname === '/api/chat' && request.method === 'POST') {
         return chat(request, env);
       }
+      if (url.pathname === '/api/debate' && request.method === 'POST') {
+        return debate(request, env);
+      }
       return fail(request, 'NOT_FOUND', '接口不存在，请检查请求路径与方法。', 404);
     } catch (err) {
       // 兜底：任何时候都不要把原始堆栈直接抛给浏览器
@@ -1089,6 +1092,101 @@ async function usageDiag(request, env) {
 
 /* --------------------------- 核心：对话 --------------------------- */
 
+/**
+ * 上游调用 → 归一化 SSE 流（含「兼容端点失败自动回退原生端点」）。
+ * chat 与 debate 共用同一套容错，避免两处逻辑走偏。
+ */
+async function streamChatUpstream(cfg, payload, meta, request) {
+  let upstream = await callUpstream(cfg, payload);
+
+  // 少数模型/端点不接受 max_tokens、reasoning_effort：去掉后重试一次
+  if (upstream.status === 400) {
+    const peek = await upstream.clone().text();
+    let retry = false;
+    if (/max_tokens|max_output_tokens/i.test(peek) && 'max_tokens' in payload) {
+      delete payload.max_tokens;
+      retry = true;
+    }
+    if (/reasoning_effort/i.test(peek) && 'reasoning_effort' in payload) {
+      delete payload.reasoning_effort;
+      retry = true;
+    }
+    if (retry) upstream = await callUpstream(cfg, payload);
+  }
+
+  /**
+   * 兼容端点对部分模型（Llama 3.2 1B/3B、Gemma、Mistral、SQLCoder…）并不开放，
+   * 会直接返回 4xx —— 但同一模型走原生 /ai/run 就一定通。
+   * 所以「不是鉴权/额度/长度问题」的 4xx 一律回退原生端点重试一次。
+   */
+  let compatError = '';
+  let nativeFail = ''; // 原生端点也失败时的「状态 + 原因」
+  let triedNative = false;
+  if (!upstream.ok) {
+    compatError = await upstream.clone().text().catch(() => '');
+    const hardStop = [401, 402, 403, 413, 429].includes(upstream.status);
+    const softFail =
+      !hardStop &&
+      (upstream.status >= 400 ||
+        /model|invalid|unsupported|not found|bad request|schema|input/i.test(compatError));
+    if (softFail) {
+      triedNative = true;
+      try {
+        const alt = await callUpstreamNative(cfg, payload);
+        if (alt.ok) {
+          upstream = alt;
+          meta.via = 'native';
+        } else {
+          const altText = await alt.text().catch(() => '');
+          // 小模型（1B/3B）原生端点的输出上限更小：max_tokens 被拒时降到 1024 再试一次
+          if (/max_tokens|max_output_tokens/i.test(altText) && payload.max_tokens > 1024) {
+            const smaller = { ...payload, max_tokens: 1024 };
+            const alt2 = await callUpstreamNative(cfg, smaller);
+            if (alt2.ok) {
+              upstream = alt2;
+              meta.via = 'native';
+              meta.limits = { ...meta.limits, max_output: 1024 };
+            } else {
+              nativeFail = `${alt2.status} ${upstreamErrorText(await alt2.text().catch(() => ''))}`.trim();
+            }
+          } else {
+            nativeFail = `${alt.status} ${upstreamErrorText(altText)}`.trim();
+          }
+        }
+      } catch (e) {
+        nativeFail = `异常 ${String(e?.message || e).slice(0, 120)}`;
+      }
+    }
+  }
+
+  /* 4. 上游报错 → 翻译成中文（把两边的原因都留在 detail 里，方便一眼定位） */
+  if (!upstream.ok) {
+    const raw = (await upstream.text().catch(() => '')) || compatError;
+    const info = translateUpstreamError(upstream.status, raw);
+    const parts = [String(info.detail || '')];
+    if (compatError && (triedNative || compatError !== raw)) {
+      parts.push(`兼容端点：${upstreamErrorText(compatError)}`);
+    }
+    if (nativeFail) parts.push(`原生端点：${nativeFail}`);
+    info.detail = parts.filter(Boolean).join('｜');
+    console.error('[chat] upstream error', upstream.status, String(raw).slice(0, 400));
+    return json(request, { ok: false, error: info }, info.status);
+  }
+
+  /* 5. 归一化 SSE：前端只认 {context} / {delta} / {usage} / {done} / {error} */
+  return new Response(pipeSSE(upstream.body, meta), {
+    status: 200,
+    headers: {
+      'Content-Type': 'text/event-stream; charset=utf-8',
+      'Cache-Control': 'no-cache, no-transform',
+      Connection: 'keep-alive',
+      'X-Accel-Buffering': 'no',
+      ...corsHeaders(request),
+    },
+  });
+}
+
+
 function aiEndpoint(accountId) {
   return `https://api.cloudflare.com/client/v4/accounts/${accountId}/ai/v1/chat/completions`;
 }
@@ -1194,11 +1292,13 @@ function buildContext(history, maxRounds, budget, msgCap) {
 
   return {
     messages: kept,
-    rounds: kept.filter((m) => m.role === 'assistant').length,
+    rounds: Math.floor(kept.length / 2),
     chars,
     trimmed,
   };
 }
+
+/* --------------------------- 对话接口 --------------------------- */
 
 async function chat(request, env) {
   /* 1. 入参校验 */
@@ -1283,93 +1383,171 @@ async function chat(request, env) {
     limits: { max_output: maxOut, reasoning },
   };
 
-  let upstream = await callUpstream(cfg, payload);
+  return streamChatUpstream(cfg, payload, meta, request);
+}
 
-  // 少数模型/端点不接受 max_tokens、reasoning_effort：去掉后重试一次
-  if (upstream.status === 400) {
-    const peek = await upstream.clone().text();
-    let retry = false;
-    if (/max_tokens|max_output_tokens/i.test(peek) && 'max_tokens' in payload) {
-      delete payload.max_tokens;
-      retry = true;
-    }
-    if (/reasoning_effort/i.test(peek) && 'reasoning_effort' in payload) {
-      delete payload.reasoning_effort;
-      retry = true;
-    }
-    if (retry) upstream = await callUpstream(cfg, payload);
+/* --------------------------- 双模型辩论 --------------------------- */
+
+const DEFAULT_DEBATE_TOKENS = 640; // 一方单轮发言：够 200 字左右 + 一点余量
+const DEFAULT_JUDGE_TOKENS = 900; // 裁判要列四五条，给宽一点
+const DEBATE_REASONING_MIN = 1600; // 推理模型的思考也算在 max_tokens 里
+
+function sideLabel(side) {
+  return side === 'pro' ? '正方' : '反方';
+}
+
+/** 收敛前端传来的发言记录：只认 pro/con，单条封顶 2400 字 */
+function normalizeTranscript(input) {
+  if (!Array.isArray(input)) return [];
+  const out = [];
+  for (const t of input.slice(-24)) {
+    if (!t) continue;
+    const side = t.side === 'con' ? 'con' : t.side === 'pro' ? 'pro' : null;
+    if (!side) continue;
+    const content = String(t.content ?? '').trim().slice(0, 2400);
+    if (!content) continue;
+    out.push({ side, round: toInt(t.round, 1, 1, 12), content });
+  }
+  return out;
+}
+
+function buildDebateMessages(topic, side, round, transcript) {
+  const sys = `你是中文辩论赛的${sideLabel(side)}。
+
+辩题：${topic}
+
+你的立场：${side === 'pro' ? '支持' : '反对'}这个辩题。
+
+规则：
+1. 只为你这一方辩护，不得中立、不得承认对方正确、不得替对方补论据。
+2. 每次发言 180-260 字，说人话；不要小标题、不要长清单、不要客套开场。
+3. 第 1 轮先立论：一句话亮出核心判断，再给 2-3 条论据（举例 / 常识 / 类比 / 反例都行）。
+4. 从第 2 轮起，必须先点出对方上一轮的具体漏洞（复述他半句话），再补强自己的论证。
+5. 不要重复自己说过的话，每轮换一个新角度（换场景、换因果链、换代价分析）。
+6. 结尾用一句话收束，语气坚定但礼貌。`;
+
+  const ask =
+    round <= 1
+      ? `现在开始第 1 轮，你是${sideLabel(side)}，请立论。`
+      : `现在轮到你（${sideLabel(side)}·第 ${round} 轮）发言。先指出对方上一轮的具体漏洞，再推进你的论证。`;
+
+  // 会话记录全部塞进一条 user 消息：连续同角色会被部分模型的 schema 拒掉，
+  // 一条消息 + 清晰标注对任何模型都安全，也更省 token。
+  const lines = trimDebateLines(transcript, side);
+  const user = lines.length
+    ? `以下是目前的交锋记录（标「你」的是你之前说过的）：\n\n${lines.join('\n\n')}\n\n${ask}`
+    : ask;
+
+  return [
+    { role: 'system', content: sys },
+    { role: 'user', content: user },
+  ];
+}
+
+/** 交锋记录控总量：保最早一轮立论 + 最新若干条，避免小模型上下文爆掉 */
+function trimDebateLines(transcript, side) {
+  const fmt = (t) => {
+    const mine = t.side === side;
+    return `【${mine ? `你（${sideLabel(t.side)}）` : sideLabel(t.side)}·第${t.round}轮】${t.content}`;
+  };
+  const budget = 7000;
+  const all = transcript.map(fmt);
+  if (!all.length) return all;
+
+  const head = all[0];
+  const kept = [];
+  let used = head.length;
+  for (let i = all.length - 1; i >= 1; i--) {
+    if (used + all[i].length > budget) break;
+    used += all[i].length;
+    kept.unshift(all[i]);
+  }
+  return kept.length === all.length - 1 ? all : [head, ...kept];
+}
+
+function buildJudgeMessages(topic, transcript) {
+  const sys = `你是辩论赛评委，中立、严格、只看论证质量。
+辩题：${topic}
+评分看四点：论点是否清晰、论据是否站得住、反驳是否有效、表达是否干净。
+不要因为某方字数多或语气强就给胜，也不要被立场影响。`;
+
+  const lines = transcript.map((t) => `【${sideLabel(t.side)}·第${t.round}轮】${t.content}`).join('\n\n');
+  const user = `${lines}
+
+请给出评审。严格按下面格式输出 Markdown，不要寒暄、不要复述原文：
+
+## 判定：正方胜 / 反方胜 / 平局
+**一句话理由**
+- 正方最强一击：…
+- 反方最强一击：…
+- 正方最大漏洞：…
+- 反方最大漏洞：…
+- 给双方各一条改进建议：…`;
+
+  return [
+    { role: 'system', content: sys },
+    { role: 'user', content: user },
+  ];
+}
+
+/**
+ * POST /api/debate —— 双模型辩论的单轮发言 / 裁判点评。
+ * 前端负责编排（谁先说、几轮、什么时候评审），后端只负责「给某一方生成一次发言」，
+ * 这样两边的历史由前端逐轮累积，逻辑清楚也方便中途暂停。
+ */
+async function debate(request, env) {
+  let body;
+  try {
+    body = await request.json();
+  } catch {
+    return fail(request, 'BAD_JSON', '请求体不是合法的 JSON。', 400);
   }
 
-  /**
-   * 兼容端点对部分模型（Llama 3.2 1B/3B、Gemma、Mistral、SQLCoder…）并不开放，
-   * 会直接返回 4xx —— 但同一模型走原生 /ai/run 就一定通。
-   * 所以「不是鉴权/额度/长度问题」的 4xx 一律回退原生端点重试一次。
-   */
-  let compatError = '';
-  let nativeFail = ''; // 原生端点也失败时的「状态 + 原因」
-  let triedNative = false;
-  if (!upstream.ok) {
-    compatError = await upstream.clone().text().catch(() => '');
-    const hardStop = [401, 402, 403, 413, 429].includes(upstream.status);
-    const softFail =
-      !hardStop &&
-      (upstream.status >= 400 ||
-        /model|invalid|unsupported|not found|bad request|schema|input/i.test(compatError));
-    if (softFail) {
-      triedNative = true;
-      try {
-        const alt = await callUpstreamNative(cfg, payload);
-        if (alt.ok) {
-          upstream = alt;
-          meta.via = 'native';
-        } else {
-          const altText = await alt.text().catch(() => '');
-          // 小模型（1B/3B）原生端点的输出上限更小：max_tokens 被拒时降到 1024 再试一次
-          if (/max_tokens|max_output_tokens/i.test(altText) && payload.max_tokens > 1024) {
-            const smaller = { ...payload, max_tokens: 1024 };
-            const alt2 = await callUpstreamNative(cfg, smaller);
-            if (alt2.ok) {
-              upstream = alt2;
-              meta.via = 'native';
-              meta.limits = { ...meta.limits, max_output: 1024 };
-            } else {
-              nativeFail = `${alt2.status} ${upstreamErrorText(await alt2.text().catch(() => ''))}`.trim();
-            }
-          } else {
-            nativeFail = `${alt.status} ${upstreamErrorText(altText)}`.trim();
-          }
-        }
-      } catch (e) {
-        nativeFail = `异常 ${String(e?.message || e).slice(0, 120)}`;
-      }
-    }
+  const mode = body?.mode === 'judge' ? 'judge' : 'turn';
+  const topic = String(body?.topic || '').trim();
+  if (!topic) return fail(request, 'EMPTY_TOPIC', '请先填写辩题。', 400);
+  if (topic.length > 160) {
+    return fail(request, 'TOPIC_TOO_LONG', `辩题太长（${topic.length} 字），请控制在 160 字以内。`, 400);
   }
 
-  /* 4. 上游报错 → 翻译成中文（把两边的原因都留在 detail 里，方便一眼定位） */
-  if (!upstream.ok) {
-    const raw = (await upstream.text().catch(() => '')) || compatError;
-    const info = translateUpstreamError(upstream.status, raw);
-    const parts = [String(info.detail || '')];
-    if (compatError && (triedNative || compatError !== raw)) {
-      parts.push(`兼容端点：${upstreamErrorText(compatError)}`);
-    }
-    if (nativeFail) parts.push(`原生端点：${nativeFail}`);
-    info.detail = parts.filter(Boolean).join('｜');
-    console.error('[chat] upstream error', upstream.status, String(raw).slice(0, 400));
-    return json(request, { ok: false, error: info }, info.status);
+  const transcript = normalizeTranscript(body?.transcript);
+  const side = body?.side === 'con' ? 'con' : 'pro';
+  const round = toInt(body?.round, 1, 1, 12);
+
+  if (mode === 'judge' && transcript.length < 2) {
+    return fail(request, 'NO_CONTENT', '还没有足够的发言记录，无法评审。', 400);
   }
 
-  /* 5. 归一化 SSE：前端只认 {context} / {delta} / {usage} / {done} / {error} */
-  return new Response(pipeSSE(upstream.body, meta), {
-    status: 200,
-    headers: {
-      'Content-Type': 'text/event-stream; charset=utf-8',
-      'Cache-Control': 'no-cache, no-transform',
-      Connection: 'keep-alive',
-      'X-Accel-Buffering': 'no',
-      ...corsHeaders(request),
-    },
-  });
+  const cfg = await readConfig(env);
+  if (!cfg?.api_token || !cfg?.account_id) {
+    return fail(request, 'NOT_CONFIGURED', '尚未完成配置。请先在"设置"里填写 Account ID 与 API Token。', 412);
+  }
+
+  const askedModel = String(body?.model || '');
+  const model = MODEL_IDS.has(askedModel) || /^@cf\/[\w./-]+$/.test(askedModel) ? askedModel : DEFAULT_MODEL;
+
+  const reasoning = isReasoningModel(model);
+  const wanted =
+    mode === 'judge'
+      ? toInt(env.MAX_JUDGE_TOKENS, DEFAULT_JUDGE_TOKENS, 128, 8192)
+      : toInt(env.MAX_DEBATE_TOKENS, DEFAULT_DEBATE_TOKENS, 128, 8192);
+  const maxOut = reasoning ? Math.max(wanted, DEBATE_REASONING_MIN) : wanted;
+
+  const messages =
+    mode === 'judge' ? buildJudgeMessages(topic, transcript) : buildDebateMessages(topic, side, round, transcript);
+
+  const payload = {
+    model,
+    messages,
+    stream: true,
+    // 辩论要有点火气，裁判要冷静
+    temperature: mode === 'judge' ? 0.3 : 0.85,
+    max_tokens: maxOut,
+  };
+  const effort = String(env.REASONING_EFFORT ?? 'low').trim();
+  if (effort && reasoning) payload.reasoning_effort = effort;
+
+  return streamChatUpstream(cfg, payload, { debate: { mode, side, round } }, request);
 }
 
 function callUpstream(cfg, payload) {

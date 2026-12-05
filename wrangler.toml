@@ -43,6 +43,10 @@ MAX_CONTEXT_MSG_CHARS = "4000"
 REASONING_EFFORT = "low"
 # 每日免费 Neurons 额度，用于把用量换算成"剩余百分比"（免费计划 10000/天，UTC 结算）
 NEURON_DAILY_LIMIT = "10000"
+# 辩论模式：某一方单轮发言的最大 token（200 字左右够了，省额度）
+MAX_DEBATE_TOKENS = "640"
+# 辩论模式：裁判点评的最大 token
+MAX_JUDGE_TOKENS = "900"
 
 # 日志（可选，排查 401/429 时很有用）
 [observability]

@@ -1496,6 +1496,476 @@ async function runModelHealth() {
   }
 }
 
+/* ============================ 双模型辩论 ============================ */
+
+const DEBATE_PRESETS = [
+  'AI 应该拥有法律人格吗？',
+  '远程办公利大于弊吗？',
+  '短视频对青少年利大于弊吗？',
+  '人类应该主动移民火星吗？',
+];
+
+const debateState = {
+  active: false,
+  running: false,
+  session: 0,
+  abort: null,
+  topic: '',
+  rounds: 2,
+  models: { pro: '', con: '' },
+  transcript: [],
+};
+
+function dLabel(side) {
+  return side === 'pro' ? '正方' : '反方';
+}
+
+function openDebateModal() {
+  if (state.streaming) {
+    toast('先等当前回答结束（或点停止）再开辩论', 'info');
+    return;
+  }
+  renderDebateSelects();
+  renderDebatePresets();
+  updateDebateEstimate();
+  $('debateModal').classList.remove('hidden');
+  $('debateModal').classList.add('flex');
+  setTimeout(() => $('debateTopic')?.focus(), 60);
+}
+
+function closeDebateModal() {
+  $('debateModal').classList.add('hidden');
+  $('debateModal').classList.remove('flex');
+}
+
+/** 只把「确定能用」的模型放进辩论下拉，避免开局就翻车 */
+function debateModelList() {
+  const ok = state.models.filter((m) => state.health[m.id]?.ok !== false);
+  return ok.length ? ok : state.models;
+}
+
+function fillDebateSelect(sel, prefer) {
+  const list = debateModelList();
+  const groups = new Map();
+  for (const m of list) {
+    const g = m.group || '其他模型';
+    if (!groups.has(g)) groups.set(g, []);
+    groups.get(g).push(m);
+  }
+  sel.innerHTML = [...groups.entries()]
+    .map(
+      ([g, arr]) =>
+        `<optgroup label="${escapeHtml(g)}">${arr
+          .map((m) => `<option value="${escapeHtml(m.id)}">${escapeHtml(m.label)}</option>`)
+          .join('')}</optgroup>`,
+    )
+    .join('');
+
+  const has = (id) => id && list.some((m) => m.id === id);
+  sel.value = has(prefer) ? prefer : list[0]?.id || '';
+}
+
+function renderDebateSelects() {
+  // 默认正方用当前选中的模型，反方换一个不同的，避免自己跟自己辩
+  const list = debateModelList();
+  const pro = state.model && list.some((m) => m.id === state.model) ? state.model : list[0]?.id;
+  const con = debateState.models.con && debateState.models.con !== pro
+    ? debateState.models.con
+    : list.find((m) => m.id !== pro)?.id || pro;
+
+  fillDebateSelect($('debateProModel'), pro);
+  fillDebateSelect($('debateConModel'), con);
+}
+
+function renderDebatePresets() {
+  const box = $('debatePresets');
+  box.innerHTML = DEBATE_PRESETS.map(
+    (t) => `<button type="button" data-topic="${escapeHtml(t)}"
+      class="rounded-lg bg-surface-soft px-2 py-1 text-[11.5px] text-ink-soft transition hover:bg-surface-mute hover:text-ink">${escapeHtml(t)}</button>`,
+  ).join('');
+  box.querySelectorAll('[data-topic]').forEach((b) => {
+    b.onclick = () => {
+      $('debateTopic').value = b.dataset.topic;
+      updateDebateEstimate();
+      $('debateTopic').focus();
+    };
+  });
+}
+
+function updateDebateEstimate() {
+  const rounds = Number($('debateRounds').value) || 2;
+  const n = rounds * 2 + 1;
+  $('debateEstimate').textContent = `共 ${n} 次调用 · ${rounds * 2} 发言 + 1 点评`;
+}
+
+function addRoundHeader(round) {
+  const el = document.createElement('div');
+  el.className = 'flex items-center gap-3 pt-1';
+  el.innerHTML = `<span class="text-[11px] font-medium tracking-wide text-ink-mute">第 ${round} 轮</span>
+    <span class="h-px flex-1 bg-line"></span>`;
+  $('debateRoundsBox').appendChild(el);
+}
+
+/** 一条发言卡片：带打字机效果，和聊天区观感一致 */
+function createDebateCard(side, round, model, isJudge = false) {
+  const wrap = document.createElement('div');
+  wrap.className = 'debate-turn';
+  const tag = isJudge
+    ? 'rounded-md bg-ink px-1.5 py-0.5 text-[10.5px] font-semibold text-white'
+    : side === 'pro'
+      ? 'rounded-md bg-ink px-1.5 py-0.5 text-[10.5px] font-semibold text-white'
+      : 'rounded-md bg-surface px-1.5 py-0.5 text-[10.5px] font-semibold text-ink ring-1 ring-line';
+  const badge = isJudge ? '裁判' : dLabel(side);
+  const skin = isJudge
+    ? 'bg-surface-soft ring-1 ring-ink/15'
+    : side === 'pro'
+      ? 'bg-surface ring-1 ring-line'
+      : 'bg-surface-soft ring-1 ring-line';
+
+  wrap.innerHTML = `
+    <div class="mb-1.5 flex items-center gap-2">
+      <span class="${tag}">${badge}</span>
+      <span class="truncate text-[11.5px] text-ink-mute">${escapeHtml(modelInfo(model).label)}</span>
+      <span class="ml-auto shrink-0 text-[10.5px] tabular-nums text-ink-mute">${isJudge ? '终审' : `第 ${round} 轮`}</span>
+    </div>
+    <div class="body md rounded-2xl px-4 py-3 ${skin}"></div>`;
+
+  $('debateRoundsBox').appendChild(wrap);
+
+  const body = wrap.querySelector('.body');
+  const col = wrap;
+  let content = '';
+  let queue = '';
+  let timer = null;
+  let finished = false;
+  let lastPaint = 0;
+
+  const paint = (streaming) => {
+    body.innerHTML = renderMarkdown(content, streaming);
+    body.classList.toggle('caret', Boolean(streaming));
+    scrollToBottom();
+  };
+
+  const tick = () => {
+    if (!queue.length) return;
+    const step = Math.max(1, Math.ceil(queue.length / 8));
+    content += queue.slice(0, step);
+    queue = queue.slice(step);
+    const now = performance.now();
+    if (now - lastPaint > 24) {
+      lastPaint = now;
+      paint(!finished || queue.length > 0);
+    }
+  };
+
+  const stopTimer = () => {
+    if (timer) clearInterval(timer);
+    timer = null;
+  };
+
+  return {
+    el: wrap,
+    push(text) {
+      if (!text) return;
+      queue += text;
+      if (!timer) timer = setInterval(tick, 20);
+    },
+    pushReasoning(text) {
+      if (!text) return;
+      const box = wrap.querySelector('.think');
+      if (box) {
+        box.textContent += text;
+        return;
+      }
+      const details = document.createElement('details');
+      details.className = 'think mb-2 rounded-xl bg-surface-soft px-3 py-2 text-[11px] leading-relaxed text-ink-mute';
+      details.open = false;
+      details.innerHTML = `<summary class="cursor-pointer select-none">思考过程</summary><div class="mt-1 whitespace-pre-wrap font-mono text-[10.5px]">${escapeHtml(text)}</div>`;
+      col.insertBefore(details, body);
+    },
+    finish() {
+      finished = true;
+      stopTimer();
+      while (queue.length) tick();
+      content += queue;
+      queue = '';
+      paint(false);
+    },
+    fail(msg, detail) {
+      finished = true;
+      stopTimer();
+      paint(false);
+      body.insertAdjacentHTML(
+        'beforeend',
+        `<div class="mt-2 rounded-xl bg-rose-50 px-3 py-2 text-[12px] leading-relaxed text-rose-800 ring-1 ring-rose-200/70">
+          ${escapeHtml(msg)}${detail ? `<div class="mt-1 break-all font-mono text-[10px] text-rose-600/80">${escapeHtml(String(detail).slice(0, 300))}</div>` : ''}
+        </div>`,
+      );
+      scrollToBottom();
+    },
+  };
+}
+
+/** 读辩论接口的 SSE，把增量喂给卡片 */
+async function streamDebateRequest(payload, card) {
+  const res = await fetch('/api/debate', {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify(payload),
+    signal: debateState.abort?.signal,
+  });
+
+  const ctype = res.headers.get('content-type') || '';
+  if (!res.ok || ctype.includes('application/json')) {
+    const data = await res.json().catch(() => null);
+    throw data?.error || { code: `HTTP_${res.status}`, message: '请求失败，请稍后重试。' };
+  }
+  if (!res.body) throw { code: 'NO_BODY', message: '当前浏览器不支持流式响应。' };
+
+  const reader = res.body.getReader();
+  const dec = new TextDecoder('utf-8');
+  let buf = '';
+  let text = '';
+
+  while (true) {
+    const { done, value } = await reader.read();
+    if (done) break;
+    buf += dec.decode(value, { stream: true });
+    let nl;
+    while ((nl = buf.indexOf('\n')) !== -1) {
+      const line = buf.slice(0, nl).trim();
+      buf = buf.slice(nl + 1);
+      if (!line.startsWith('data:')) continue;
+      const raw = line.slice(5).trim();
+      if (!raw || raw === '[DONE]') continue;
+      let obj;
+      try {
+        obj = JSON.parse(raw);
+      } catch {
+        continue;
+      }
+      if (obj.error) throw obj.error;
+      if (obj.reasoning) card.pushReasoning(obj.reasoning);
+      if (obj.delta) {
+        text += obj.delta;
+        card.push(obj.delta);
+      }
+    }
+  }
+  try {
+    reader.releaseLock();
+  } catch {}
+  return { text };
+}
+
+async function speakTurn(side, round, session) {
+  const model = debateState.models[side];
+  const card = createDebateCard(side, round, model);
+  setStatus(`${dLabel(side)}发言中…（第 ${round} 轮）`);
+
+  try {
+    const out = await streamDebateRequest(
+      {
+        mode: 'turn',
+        topic: debateState.topic,
+        side,
+        round,
+        model,
+        transcript: debateState.transcript,
+      },
+      card,
+    );
+    if (session !== debateState.session) return;
+
+    const text = String(out.text || '').trim();
+    if (!text) {
+      card.fail('模型没有返回内容，辩论已中断。', '可以换个模型再来一局');
+      debateState.running = false;
+      return;
+    }
+    debateState.transcript.push({ side, round, content: text });
+    card.finish();
+  } catch (e) {
+    if (session !== debateState.session) return;
+    if (e?.name === 'AbortError' || debateState.running === false) {
+      card.fail('已停止', '');
+      return;
+    }
+    card.fail(e?.message || '这一轮失败了', e?.detail || e?.code || '');
+    debateState.running = false;
+  }
+}
+
+/** 裁判优先用便宜但不弱的模型 */
+function pickJudgeModel() {
+  const list = debateModelList();
+  const prefer = ['@cf/openai/gpt-oss-20b', '@cf/meta/llama-3.3-70b-instruct-fp8-fast', '@cf/meta/llama-3.1-8b-instruct'];
+  for (const id of prefer) {
+    if (list.some((m) => m.id === id)) return id;
+  }
+  return list[0]?.id || state.model;
+}
+
+async function judgeDebate(session) {
+  if (debateState.transcript.length < 2) return;
+  setStatus('裁判评估中…');
+  const model = pickJudgeModel();
+  const card = createDebateCard('pro', 0, model, true);
+  try {
+    const out = await streamDebateRequest(
+      { mode: 'judge', topic: debateState.topic, model, transcript: debateState.transcript },
+      card,
+    );
+    if (session !== debateState.session) return;
+    if (!String(out.text || '').trim()) {
+      card.fail('裁判没有给出结论。', '');
+      return;
+    }
+    card.finish();
+  } catch (e) {
+    if (session !== debateState.session) return;
+    if (e?.name === 'AbortError' || debateState.running === false) return;
+    card.fail(e?.message || '点评失败了', e?.detail || '');
+  }
+}
+
+function renderDebateFooter(done = false) {
+  const box = $('debateFooter');
+  const btn = (act, label, primary = false) =>
+    `<button data-act="${act}" class="rounded-xl px-3 py-1.5 text-[12.5px] font-medium transition ${
+      primary
+        ? 'bg-ink text-white hover:bg-ink/80'
+        : 'bg-surface-soft text-ink-soft hover:bg-surface-mute hover:text-ink'
+    }">${label}</button>`;
+
+  box.innerHTML = debateState.running
+    ? btn('stop', '停止辩论')
+    : `${btn('again', '再来一局', true)}${btn('copy', '复制全文')}${btn('back', '回到对话')}`;
+
+  box.querySelectorAll('[data-act]').forEach((b) => {
+    b.onclick = () => {
+      const act = b.dataset.act;
+      if (act === 'stop') stopDebate();
+      if (act === 'again') openDebateModal();
+      if (act === 'copy') copyDebate();
+      if (act === 'back') exitDebate();
+    };
+  });
+
+  if (!done && !debateState.running) return;
+}
+
+async function startDebate() {
+  const topic = $('debateTopic').value.trim();
+  const pro = $('debateProModel').value;
+  const con = $('debateConModel').value;
+  const rounds = Number($('debateRounds').value) || 2;
+
+  if (!state.configured) {
+    toast('先去设置里填 Account ID 和 Token', 'info');
+    openSettings();
+    return;
+  }
+  if (topic.length < 2) {
+    toast('辩题太短了，写清楚一点', 'error');
+    $('debateTopic').focus();
+    return;
+  }
+  if (!pro || !con) {
+    toast('请选择正方和反方模型', 'error');
+    return;
+  }
+
+  closeDebateModal();
+
+  debateState.active = true;
+  debateState.running = true;
+  debateState.session += 1;
+  const session = debateState.session;
+  debateState.topic = topic;
+  debateState.rounds = rounds;
+  debateState.models = { pro, con };
+  debateState.transcript = [];
+  debateState.abort = new AbortController();
+
+  // 辩论内容不进聊天历史：退出后原来的对话原样还在
+  $('emptyState').classList.add('hidden');
+  $('chatList').classList.add('hidden');
+  $('banner').classList.add('hidden');
+  $('composerBar').classList.add('hidden');
+  $('debateStage').classList.remove('hidden');
+  $('debateTopicText').textContent = topic;
+  $('debateMeta').innerHTML =
+    `${rounds} 轮 · 正方 ${escapeHtml(modelInfo(pro).label)}` +
+    `<span class="px-1.5 text-line">vs</span>反方 ${escapeHtml(modelInfo(con).label)}`;
+  $('debateRoundsBox').innerHTML = '';
+  renderDebateFooter();
+  setStatus('辩论开始…');
+  window.scrollTo({ top: 0, behavior: 'smooth' });
+
+  try {
+    for (let r = 1; r <= rounds; r++) {
+      if (!debateState.running || session !== debateState.session) return;
+      addRoundHeader(r);
+      for (const side of ['pro', 'con']) {
+        if (!debateState.running || session !== debateState.session) return;
+        await speakTurn(side, r, session);
+        if (!debateState.running) return;
+      }
+    }
+    if (debateState.running && session === debateState.session) {
+      await judgeDebate(session);
+    }
+  } finally {
+    if (session === debateState.session) {
+      debateState.running = false;
+      setStatus('辩论结束');
+      renderDebateFooter(true);
+      loadUsage();
+    }
+  }
+}
+
+function stopDebate() {
+  debateState.running = false;
+  try {
+    debateState.abort?.abort();
+  } catch {}
+  setStatus('已停止');
+  renderDebateFooter(true);
+  toast('辩论已停止', 'info');
+}
+
+function exitDebate() {
+  if (debateState.running) stopDebate();
+  debateState.active = false;
+  debateState.session += 1;
+  $('debateStage').classList.add('hidden');
+  $('debateRoundsBox').innerHTML = '';
+  $('debateFooter').innerHTML = '';
+  $('composerBar').classList.remove('hidden');
+  $('chatList').classList.remove('hidden');
+  restoreEmpty();
+  setStatus('就绪');
+}
+
+function copyDebate() {
+  if (!debateState.transcript.length) {
+    toast('还没有可复制的内容', 'info');
+    return;
+  }
+  const lines = [`# 辩论：${debateState.topic}`, ''];
+  lines.push(`正方：${modelInfo(debateState.models.pro).label}　反方：${modelInfo(debateState.models.con).label}`, '');
+  for (const t of debateState.transcript) {
+    lines.push(`## ${dLabel(t.side)} · 第 ${t.round} 轮`, '', t.content, '');
+  }
+  const text = lines.join('\n');
+  navigator.clipboard?.writeText(text).then(
+    () => toast('辩论全文已复制', 'ok'),
+    () => toast('复制失败，请手动选择文本', 'error'),
+  );
+}
+
 async function bootstrap() {
   renderSuggestions();
   loadHistory();
@@ -1555,12 +2025,33 @@ async function bootstrap() {
   $('btnSyncModels').addEventListener('click', syncModelsFromCloud);
   $('btnHealth').addEventListener('click', runModelHealth);
 
+  // 辩论模式
+  $('btnDebate').addEventListener('click', openDebateModal);
+  $('btnDebateHint').addEventListener('click', openDebateModal);
+  $('btnDebateClose').addEventListener('click', closeDebateModal);
+  $('btnDebateCancel').addEventListener('click', closeDebateModal);
+  $('btnDebateStart').addEventListener('click', startDebate);
+  $('debateRounds').addEventListener('change', updateDebateEstimate);
+  $('debateModal').addEventListener('click', (e) => {
+    if (e.target === $('debateModal')) closeDebateModal();
+  });
+  $('debateTopic').addEventListener('keydown', (e) => {
+    if (e.key === 'Enter') {
+      e.preventDefault();
+      startDebate();
+    }
+  });
+  document.addEventListener('keydown', (e) => {
+    if (e.key === 'Escape' && !$('debateModal').classList.contains('hidden')) closeDebateModal();
+  });
+
   $('btnEye').addEventListener('click', () => {
     const inp = $('apiToken');
     inp.type = inp.type === 'password' ? 'text' : 'password';
   });
 
   $('btnClear').addEventListener('click', () => {
+    if (debateState.active) exitDebate();
     if (state.streaming) stopStreaming();
     state.session += 1;
     state.history = [];
