@@ -15,7 +15,6 @@ const LS = {
   admin: 'cfchat.admin',
   context: 'cfchat.context', // 上下文轮数
 };
-
 // 0 = 无记忆；数值需与后端 MAX_CONTEXT_ROUNDS 上限配合（超出会被服务端压回）
 const CTX_OPTIONS = [
   { v: 0, label: '关闭（无记忆）', hint: '每次请求完全独立，最省额度' },
@@ -37,7 +36,11 @@ const state = {
   usage: null, // 今日额度（Neurons）：{ ok, percent_left, used, limit, ... } 或 { ok:false, error }
   neuronLimit: 10000, // 每日免费额度，服务端 /api/models 下发
   health: {}, // { [modelId]: { ok, via, status, error } } 上次可用性探测结果
+  user: null, // 已登录账号：/api/auth/me 返回的对象；null = 游客
+  authInfo: null, // { has_owner, registration_open, guest_credentials }
 };
+
+const ICON_USER = `<svg class="h-[15px] w-[15px]" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round"><circle cx="12" cy="8" r="3.6"/><path d="M4.5 20.2a7.5 7.5 0 0 1 15 0"/></svg>`;
 
 const ICON_SEND = `<svg class="h-[18px] w-[18px]" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M12 19V5M5 12l7-7 7 7"/></svg>`;
 const ICON_STOP = `<svg class="h-[15px] w-[15px]" viewBox="0 0 24 24" fill="currentColor"><rect x="5" y="5" width="14" height="14" rx="2.5"/></svg>`;
@@ -921,7 +924,7 @@ async function send(rawText) {
   // 先按当前轮数取好上下文，再把自己这句存进历史（否则会重复带上自己）
   const history = buildContextPayload(state.contextRounds);
 
-  state.history.push({ role: 'user', content: text });
+  state.history.push({ role: 'user', content: text, ts: Date.now() });
   persist();
   renderUserMessage(text);
 
@@ -950,7 +953,7 @@ async function send(rawText) {
     if (session !== state.session) return; // 用户已经点了"新对话"，丢弃本次结果
 
     if (out.answer.trim()) {
-      state.history.push({ role: 'assistant', content: out.answer, model: state.model });
+      state.history.push({ role: 'assistant', content: out.answer, model: state.model, ts: Date.now() });
       persist();
     }
   } finally {
@@ -1021,7 +1024,7 @@ async function continueGeneration(bubble) {
     const full = bubble.getContent();
     const last = state.history[state.history.length - 1];
     if (last && last.role === 'assistant') last.content = full;
-    else state.history.push({ role: 'assistant', content: full, model: state.model });
+    else state.history.push({ role: 'assistant', content: full, model: state.model, ts: Date.now() });
     persist();
   } finally {
     state.controller = null;
@@ -1036,16 +1039,25 @@ function stopStreaming() {
 
 /* ============================ 历史持久化 ============================ */
 
+/**
+ * 每个账号一份本地历史：登录后自动切到 cfchat.history.<网站ID>，
+ * 游客仍用原来的 cfchat.history，老数据不会丢。
+ */
+function historyKey() {
+  return state.user?.site_id ? `${LS.history}.${state.user.site_id}` : LS.history;
+}
+
 function persist() {
   try {
     const trimmed = state.history.slice(-60);
-    localStorage.setItem(LS.history, JSON.stringify(trimmed));
+    localStorage.setItem(historyKey(), JSON.stringify(trimmed));
   } catch {}
 }
 
 function loadHistory() {
+  state.history = [];
   try {
-    const arr = JSON.parse(localStorage.getItem(LS.history) || '[]');
+    const arr = JSON.parse(localStorage.getItem(historyKey()) || '[]');
     if (Array.isArray(arr)) state.history = arr.filter((m) => m && typeof m.content === 'string');
   } catch {
     state.history = [];
@@ -1064,6 +1076,506 @@ function renderHistory() {
   }
   restoreEmpty();
   scrollToBottom(true);
+}
+
+/* ============================ 账号 · 登录 / 凭据 / 云备份 ============================ */
+
+let authTab = 'login';
+
+function fmtTime(s) {
+  if (!s) return '';
+  // D1 的 datetime('now') 是 UTC 'YYYY-MM-DD HH:MM:SS'
+  const d = new Date(String(s).replace(' ', 'T') + (/[Z+]/.test(String(s)) ? '' : 'Z'));
+  if (Number.isNaN(d.getTime())) return String(s);
+  return d.toLocaleString('zh-CN', { month: '2-digit', day: '2-digit', hour: '2-digit', minute: '2-digit' });
+}
+
+function setLine(el, text, kind = 'info') {
+  if (!el) return;
+  // 用内联色值，避免把 text-[11.5px] 这类布局类一起洗掉
+  const tones = {
+    info: ['#f9f9f9', '#5d5d5d', 'transparent'],
+    ok: ['#ecfdf5', '#065f46', '#a7f3d0'],
+    warn: ['#fffbeb', '#92400e', '#fde68a'],
+    error: ['#fff1f2', '#9f1239', '#fecdd3'],
+  };
+  const [bg, fg, ring] = tones[kind] || tones.info;
+  el.classList.remove('hidden');
+  el.style.background = bg;
+  el.style.color = fg;
+  el.style.boxShadow = ring === 'transparent' ? 'none' : `inset 0 0 0 1px ${ring}`;
+  el.textContent = text;
+}
+
+function openAccount() {
+  $('accountModal').classList.remove('hidden');
+  $('accountModal').classList.add('flex');
+  renderAuthUI();
+  if (state.user) loadCloudList();
+  else setTimeout(() => $('authSiteId')?.focus(), 60);
+}
+
+function closeAccount() {
+  $('accountModal').classList.add('hidden');
+  $('accountModal').classList.remove('flex');
+}
+
+function setAuthTab(tab) {
+  authTab = tab === 'register' ? 'register' : 'login';
+  document.querySelectorAll('[data-auth-tab]').forEach((b) => {
+    const on = b.getAttribute('data-auth-tab') === authTab;
+    b.className = `flex-1 rounded-lg py-1.5 text-[12.5px] font-medium transition ${
+      on ? 'bg-surface text-ink shadow-composer' : 'text-ink-mute hover:text-ink-soft'
+    }`;
+  });
+  $('authConfirmWrap').classList.toggle('hidden', authTab !== 'register');
+  $('btnAuthSubmit').textContent = authTab === 'register' ? '注册并登录' : '登录';
+  $('authPassword').setAttribute('autocomplete', authTab === 'register' ? 'new-password' : 'current-password');
+  $('authMsg').classList.add('hidden');
+  $('authFoot').textContent =
+    authTab === 'register'
+      ? '第一个注册的账号会成为站点所有者；之后注册的都是成员。'
+      : '不登录也能聊，只是记录只存在本机浏览器；登录后凭据跟着账号走，换设备也在。';
+}
+
+/** 同步所有跟登录态相关的界面 */
+function renderAuthUI() {
+  const u = state.user;
+  const pill = $('acctPill');
+  if (u) {
+    pill.textContent = (u.site_id || 'U').slice(0, 1).toUpperCase();
+    pill.className = 'grid h-[26px] w-[26px] place-items-center rounded-full bg-ink text-[11.5px] font-semibold text-white transition';
+    $('btnAccount').title = `已登录：${u.site_id}`;
+    $('drawerAcctDot').className = 'h-2 w-2 shrink-0 rounded-full bg-emerald-500';
+    $('drawerAcctText').textContent = `已登录 · ${u.site_id}`;
+    $('drawerAcctBtn').textContent = '账号';
+  } else {
+    pill.innerHTML = ICON_USER;
+    pill.className = 'grid h-[26px] w-[26px] place-items-center rounded-full bg-surface-mute text-[11.5px] font-semibold text-ink-soft transition';
+    $('btnAccount').title = '登录 / 注册';
+    $('drawerAcctDot').className = 'h-2 w-2 shrink-0 rounded-full bg-line';
+    $('drawerAcctText').textContent = '未登录 · 记录只存本机';
+    $('drawerAcctBtn').textContent = '登录';
+  }
+
+  $('authGuest').classList.toggle('hidden', Boolean(u));
+  $('authUser').classList.toggle('hidden', !u);
+
+  if (u) {
+    $('acctAvatar').textContent = (u.site_id || 'U').slice(0, 1).toUpperCase();
+    $('acctName').textContent = u.site_id;
+    const bits = [];
+    if (u.created_at) bits.push(`注册于 ${fmtTime(u.created_at)}`);
+    if (u.last_login_at) bits.push(`上次登录 ${fmtTime(u.last_login_at)}`);
+    $('acctMeta').textContent = bits.join(' · ') || '—';
+    $('acctRole').textContent = u.role === 'owner' ? '所有者' : '成员';
+    $('acctAccountId').value = u.account_id || '';
+    $('acctApiToken').value = '';
+    $('acctApiToken').placeholder = u.token_masked ? `${u.token_masked}（留空不改）` : 'cfut_...';
+    $('acctCredState').textContent = u.has_credentials ? '已保存' : '未保存';
+    $('acctCredState').className = u.has_credentials ? 'text-[11px] text-emerald-600' : 'text-[11px] text-amber-600';
+  }
+
+  updateBanner();
+}
+
+/** 未配置提示条：区分「没登录」和「登录了但自己没填凭据」 */
+function updateBanner() {
+  if (state.configured) {
+    $('banner').classList.add('hidden');
+    return;
+  }
+  $('banner').classList.remove('hidden');
+  const t = $('bannerText');
+  if (!t) return;
+  t.textContent = state.user
+    ? `账号 ${state.user.site_id} 还没填自己的 Cloudflare 凭据，填完就能聊。`
+    : '还没配置模型服务，填写 Account ID 与 API Token 后即可对话。';
+}
+
+async function loadAuthMe() {
+  try {
+    const res = await fetch('/api/auth/me', { credentials: 'same-origin' });
+    const data = await res.json();
+    state.authInfo = data;
+    state.user = data?.user || null;
+  } catch {
+    state.authInfo = null;
+    state.user = null;
+  }
+  renderAuthUI();
+}
+
+/** 登录/登出后：切历史、重读配置与额度 */
+async function afterAuthChange() {
+  if (state.streaming) stopStreaming();
+  state.session += 1;
+  $('chatList').innerHTML = '';
+  loadHistory();
+  renderHistory();
+  configLoaded = false;
+  await loadConfig();
+  usageAt = 0;
+  loadUsage(true);
+  renderModelSelect();
+  renderAuthUI();
+  // 登录/退出后云备份列表要跟着刷新（openAccount 里那次可能还是游客状态）
+  if (state.user) loadCloudList();
+  else if ($('cloudList')) $('cloudList').innerHTML = '';
+}
+
+async function submitAuth(e) {
+  e.preventDefault();
+  const siteId = $('authSiteId').value.trim();
+  const pw = $('authPassword').value;
+  const btn = $('btnAuthSubmit');
+  const isReg = authTab === 'register';
+
+  if (!siteId) return setLine($('authMsg'), '请填写网站 ID。', 'error');
+  if (pw.length < 8) return setLine($('authMsg'), '密码至少 8 位。', 'error');
+  if (isReg && pw !== $('authPassword2').value) return setLine($('authMsg'), '两次输入的密码不一致。', 'error');
+
+  btn.disabled = true;
+  btn.textContent = isReg ? '注册中…' : '登录中…';
+  try {
+    const res = await fetch(`/api/auth/${isReg ? 'register' : 'login'}`, {
+      method: 'POST',
+      credentials: 'same-origin',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ site_id: siteId, password: pw }),
+    });
+    const data = await res.json().catch(() => null);
+    if (!res.ok || !data?.ok) {
+      setLine($('authMsg'), data?.error?.message || '操作失败，请稍后重试。', 'error');
+      return;
+    }
+    state.user = data.user;
+    $('authPassword').value = '';
+    $('authPassword2').value = '';
+    $('authMsg').classList.add('hidden');
+    await afterAuthChange();
+    toast(isReg ? `已注册并登录：${data.user.site_id}` : `欢迎回来，${data.user.site_id}`, 'ok');
+    if (isReg && data.is_first) toast('你是第一个账号，已自动成为站点所有者', 'info');
+  } catch (err) {
+    setLine($('authMsg'), '网络异常：' + (err?.message || err), 'error');
+  } finally {
+    btn.disabled = false;
+    btn.textContent = isReg ? '注册并登录' : '登录';
+  }
+}
+
+async function doLogout() {
+  try {
+    await fetch('/api/auth/logout', { method: 'POST', credentials: 'same-origin' });
+  } catch {}
+  state.user = null;
+  state.authInfo = null;
+  closeAccount();
+  await afterAuthChange();
+  toast('已退出登录，回到游客模式', 'ok');
+}
+
+async function saveAcctCred() {
+  const accountId = $('acctAccountId').value.trim();
+  const token = $('acctApiToken').value.trim();
+  const btn = $('btnAcctSaveCred');
+  if (!/^[0-9a-f]{32}$/i.test(accountId)) {
+    return setLine($('acctCredMsg'), 'Account ID 应为 32 位十六进制字符。', 'error');
+  }
+  if (!state.user?.has_credentials && !token) {
+    return setLine($('acctCredMsg'), '第一次保存需要填 API Token。', 'error');
+  }
+  btn.disabled = true;
+  btn.textContent = '保存中…';
+  try {
+    const res = await fetch('/api/config', {
+      method: 'POST',
+      credentials: 'same-origin',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ account_id: accountId, api_token: token, scope: 'user' }),
+    });
+    const data = await res.json().catch(() => null);
+    if (!res.ok || !data?.ok) {
+      setLine($('acctCredMsg'), data?.error?.message || '保存失败，请稍后重试。', 'error');
+      return;
+    }
+    state.user = {
+      ...state.user,
+      account_id: data.account_id,
+      token_masked: data.token_masked,
+      has_credentials: true,
+    };
+    $('acctApiToken').value = '';
+    $('acctApiToken').placeholder = `${data.token_masked}（留空不改）`;
+    $('acctCredState').textContent = '已保存';
+    $('acctCredState').className = 'text-[11px] text-emerald-600';
+    configLoaded = false;
+    await loadConfig();
+    usageAt = 0;
+    loadUsage(true);
+    setLine($('acctCredMsg'), data.warning || '已保存到你的账号，之后用这份凭据调用模型。', data.warning ? 'warn' : 'ok');
+  } catch (err) {
+    setLine($('acctCredMsg'), '网络异常：' + (err?.message || err), 'error');
+  } finally {
+    btn.disabled = false;
+    btn.textContent = '保存到我的账号';
+  }
+}
+
+async function changePw() {
+  const oldPw = $('pwOld').value;
+  const newPw = $('pwNew').value;
+  const msg = $('pwMsg');
+  if (newPw.length < 8) return setLine(msg, '新密码至少 8 位。', 'error');
+  try {
+    const res = await fetch('/api/auth/password', {
+      method: 'POST',
+      credentials: 'same-origin',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ old_password: oldPw, new_password: newPw }),
+    });
+    const data = await res.json().catch(() => null);
+    if (!res.ok || !data?.ok) return setLine(msg, data?.error?.message || '修改失败。', 'error');
+    $('pwOld').value = '';
+    $('pwNew').value = '';
+    setLine(msg, '密码已更新，其它设备上的登录已失效。', 'ok');
+    toast('密码已更新', 'ok');
+  } catch (err) {
+    setLine(msg, '网络异常：' + (err?.message || err), 'error');
+  }
+}
+
+/* ---------- 聊天记录：导出 / 导入 ---------- */
+
+// 这份结构就是以后接 Agent 的输入格式：messages + meta，不带任何 UI 状态
+const EXPORT_SCHEMA = 1;
+
+function buildTranscript() {
+  return {
+    app: 'cfchat',
+    schema: EXPORT_SCHEMA,
+    kind: 'chat-transcript',
+    exported_at: new Date().toISOString(),
+    user: state.user?.site_id || null,
+    model: state.model,
+    context_rounds: state.contextRounds,
+    count: state.history.length,
+    messages: state.history.map((m) => ({
+      role: m.role,
+      content: m.content,
+      ...(m.model ? { model: m.model } : {}),
+      ...(m.ts ? { ts: m.ts } : {}),
+    })),
+    // 给未来的 Agent 留位置：绑定工具、系统提示、运行参数
+    agent: { status: 'unbound', tools: [], system: '', temperature: 0.7 },
+  };
+}
+
+function stampName() {
+  const d = new Date();
+  const p = (n) => String(n).padStart(2, '0');
+  return `${d.getFullYear()}${p(d.getMonth() + 1)}${p(d.getDate())}-${p(d.getHours())}${p(d.getMinutes())}`;
+}
+
+function exportChat() {
+  if (!state.history.length) {
+    toast('还没有聊天记录可以导出', 'info');
+    return;
+  }
+  const blob = new Blob([JSON.stringify(buildTranscript(), null, 2)], { type: 'application/json' });
+  const url = URL.createObjectURL(blob);
+  const a = document.createElement('a');
+  a.href = url;
+  a.download = `chat-${stampName()}.json`;
+  document.body.appendChild(a);
+  a.click();
+  a.remove();
+  setTimeout(() => URL.revokeObjectURL(url), 4000);
+  toast(`已导出 ${state.history.length} 条消息`, 'ok');
+}
+
+/** 兼容多种来源：本站导出、纯数组、ChatGPT 风格 {messages:[...]}、旧字段 history */
+function normalizeImport(raw) {
+  let data;
+  try {
+    data = JSON.parse(raw);
+  } catch {
+    return { error: '不是合法的 JSON 文件。' };
+  }
+  const list = Array.isArray(data)
+    ? data
+    : Array.isArray(data?.messages)
+      ? data.messages
+      : Array.isArray(data?.history)
+        ? data.history
+        : null;
+  if (!list) return { error: '文件里找不到 messages / history 数组。' };
+
+  const clean = list
+    .filter((m) => m && typeof m.content === 'string' && (m.role === 'user' || m.role === 'assistant'))
+    .map((m) => {
+      const item = { role: m.role, content: m.content, ts: Number(m.ts) || Date.now() };
+      if (typeof m.model === 'string' && m.model) item.model = m.model;
+      return item;
+    });
+  if (!clean.length) return { error: '文件里没有可用的 user / assistant 消息。' };
+  return { messages: clean, meta: Array.isArray(data) ? null : data };
+}
+
+async function importChatFile(file) {
+  if (!file) return;
+  let text = '';
+  try {
+    text = await file.text();
+  } catch {
+    toast('读取文件失败', 'error');
+    return;
+  }
+  const out = normalizeImport(text);
+  if (out.error) {
+    toast(out.error, 'error');
+    return;
+  }
+  const n = out.messages.length;
+  if (!confirm(`导入 ${n} 条消息，会替换当前对话（当前 ${state.history.length} 条）。继续？`)) return;
+
+  if (state.streaming) stopStreaming();
+  state.session += 1;
+  state.history = out.messages.slice(-60);
+  persist();
+  $('chatList').innerHTML = '';
+  renderHistory();
+  setStatus('就绪');
+
+  const model = out.meta?.model;
+  if (model && state.models.some((m) => m.id === model)) {
+    state.model = model;
+    localStorage.setItem(LS.model, model);
+    renderModelSelect();
+  }
+  toast(`已导入 ${state.history.length} 条消息`, 'ok');
+}
+
+function pickImportFile() {
+  const el = $('importFile');
+  el.value = '';
+  el.click();
+}
+
+/* ---------- 聊天记录：云端备份（D1） ---------- */
+
+async function loadCloudList() {
+  const box = $('cloudList');
+  if (!box) return;
+  if (!state.user) {
+    box.innerHTML = '<p class="text-[11px] text-ink-mute">登录后才能用云端备份。</p>';
+    return;
+  }
+  box.innerHTML = '<p class="text-[11px] text-ink-mute">读取中…</p>';
+  try {
+    const res = await fetch('/api/chatlog', { credentials: 'same-origin' });
+    const data = await res.json().catch(() => null);
+    if (!res.ok || !data?.ok) {
+      box.innerHTML = `<p class="text-[11px] text-rose-600">${escapeHtml(data?.error?.message || '读取失败')}</p>`;
+      return;
+    }
+    const items = data.items || [];
+    if (!items.length) {
+      box.innerHTML = '<p class="text-[11px] text-ink-mute">还没有云端备份。</p>';
+      return;
+    }
+    box.innerHTML = items
+      .map(
+        (it) => `<div class="flex items-center gap-2 rounded-xl bg-surface-soft px-2.5 py-2">
+          <div class="min-w-0 flex-1">
+            <div class="truncate text-[11.5px] text-ink">${escapeHtml(it.title || '未命名对话')}</div>
+            <div class="text-[10.5px] text-ink-mute">${it.msg_count} 条 · ${escapeHtml(fmtTime(it.created_at))}</div>
+          </div>
+          <button type="button" data-cloud-restore="${it.id}" class="shrink-0 rounded-md bg-surface px-1.5 py-0.5 text-[10.5px] font-medium text-ink transition hover:bg-surface-mute">恢复</button>
+          <button type="button" data-cloud-del="${it.id}" class="shrink-0 rounded-md px-1.5 py-0.5 text-[10.5px] font-medium text-rose-600 transition hover:bg-rose-50">删除</button>
+        </div>`,
+      )
+      .join('');
+  } catch (err) {
+    box.innerHTML = `<p class="text-[11px] text-rose-600">${escapeHtml('网络异常：' + (err?.message || err))}</p>`;
+  }
+}
+
+async function backupCurrent() {
+  if (!state.user) {
+    toast('先登录再用云端备份', 'info');
+    return;
+  }
+  if (!state.history.length) {
+    toast('当前没有对话可备份', 'info');
+    return;
+  }
+  const btn = $('btnAcctBackup');
+  btn.disabled = true;
+  btn.textContent = '备份中…';
+  try {
+    const firstUser = state.history.find((m) => m.role === 'user');
+    const res = await fetch('/api/chatlog', {
+      method: 'POST',
+      credentials: 'same-origin',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        title: firstUser?.content?.slice(0, 60) || '未命名对话',
+        model: state.model,
+        messages: state.history,
+      }),
+    });
+    const data = await res.json().catch(() => null);
+    if (!res.ok || !data?.ok) {
+      toast(data?.error?.message || '备份失败', 'error');
+      return;
+    }
+    toast(`已备份 ${data.msg_count} 条消息到云端`, 'ok');
+    loadCloudList();
+  } catch (err) {
+    toast('网络异常：' + (err?.message || err), 'error');
+  } finally {
+    btn.disabled = false;
+    btn.textContent = '备份当前对话';
+  }
+}
+
+async function restoreCloud(id) {
+  try {
+    const res = await fetch(`/api/chatlog/${id}`, { credentials: 'same-origin' });
+    const data = await res.json().catch(() => null);
+    if (!res.ok || !data?.ok) {
+      toast(data?.error?.message || '读取失败', 'error');
+      return;
+    }
+    const msgs = (data.item?.messages || []).filter((m) => m && typeof m.content === 'string');
+    if (!msgs.length) return toast('这份备份是空的', 'info');
+    if (!confirm(`恢复「${data.item.title || '未命名对话'}」（${msgs.length} 条），会替换当前对话。继续？`)) return;
+
+    if (state.streaming) stopStreaming();
+    state.session += 1;
+    state.history = msgs.slice(-60).map((m) => ({ ...m, ts: m.ts || Date.now() }));
+    persist();
+    $('chatList').innerHTML = '';
+    renderHistory();
+    closeAccount();
+    toast('已恢复这份对话', 'ok');
+  } catch (err) {
+    toast('网络异常：' + (err?.message || err), 'error');
+  }
+}
+
+async function deleteCloud(id) {
+  if (!confirm('删除这份云端备份？')) return;
+  try {
+    const res = await fetch(`/api/chatlog/${id}`, { method: 'DELETE', credentials: 'same-origin' });
+    const data = await res.json().catch(() => null);
+    if (!res.ok || !data?.ok) return toast(data?.error?.message || '删除失败', 'error');
+    toast('已删除', 'ok');
+    loadCloudList();
+  } catch (err) {
+    toast('网络异常：' + (err?.message || err), 'error');
+  }
 }
 
 /* ============================ 设置抽屉 ============================ */
@@ -1140,18 +1652,28 @@ function applyConfig(data) {
   const txt = $('cfgText');
   if (state.configured) {
     dot.className = 'h-2 w-2 shrink-0 rounded-full bg-emerald-500';
-    txt.innerHTML = `已配置 · Token <span class="font-mono">${escapeHtml(data.token_masked || '')}</span>${data.updated_at ? ` · ${escapeHtml(data.updated_at)}` : ''}`;
-    $('banner').classList.add('hidden');
+    const scopeTag =
+      data?.scope === 'user'
+        ? `<span class="rounded bg-surface-mute px-1 py-0.5 text-[10px] text-ink-soft">账号 ${escapeHtml(data.site_id || '')}</span>`
+        : data?.scope === 'global'
+          ? '<span class="rounded bg-surface-mute px-1 py-0.5 text-[10px] text-ink-soft">站点默认</span>'
+          : '';
+    txt.innerHTML = `已配置 ${scopeTag} · Token <span class="font-mono">${escapeHtml(data.token_masked || '')}</span>${data.updated_at ? ` · ${escapeHtml(data.updated_at)}` : ''}`;
   } else {
     dot.className = 'h-2 w-2 shrink-0 rounded-full bg-amber-400';
-    txt.textContent = '未配置：填写下方两项后保存即可开始对话';
-    $('banner').classList.remove('hidden');
+    txt.textContent = state.user
+      ? `账号 ${state.user.site_id} 还没填自己的 Cloudflare 凭据`
+      : '未配置：填写下方两项后保存即可开始对话';
   }
 
   updateEndpointPreview();
   $('tokenHint').innerHTML = data?.configured
-    ? '已保存过 Token。如需更换直接填新的；留空则保持不变。'
+    ? data?.scope === 'user'
+      ? '这份凭据只属于你的账号，换浏览器登录同样生效。要改就填新的，留空保持不变。'
+      : '这是站点默认凭据（未登录访客共用）。登录后保存会写进你自己的账号。'
     : '令牌需要两项权限：<span class="font-mono text-ink-soft">Workers AI</span>（对话）与 <span class="font-mono text-ink-soft">Account Analytics: Read</span>（看额度）。';
+
+  updateBanner();
 }
 
 async function saveConfig(e) {
@@ -1184,20 +1706,32 @@ async function saveConfig(e) {
 
     const res = await fetch('/api/config', {
       method: 'POST',
+      credentials: 'same-origin',
       headers,
-      body: JSON.stringify({ account_id, api_token }),
+      // 登录后保存 = 写进自己的账号；未登录 = 写站点默认（仅所有者/管理口令可用）
+      body: JSON.stringify({ account_id, api_token, scope: state.user ? 'user' : 'global' }),
     });
     const data = await res.json().catch(() => null);
 
     if (!res.ok || !data?.ok) {
       showSaveMsg(data?.error?.message || '保存失败，请稍后重试', false);
       if (data?.error?.code === 'ADMIN_REQUIRED') $('advWrap').classList.remove('hidden');
+      if (data?.error?.code === 'OWNER_REQUIRED' || data?.error?.code === 'LOGIN_REQUIRED') {
+        // 站点默认配置被保护起来了：引导去账号里存自己的凭据
+        $('saveMsg').classList.remove('hidden');
+        $('saveMsg').className = 'mb-2.5 rounded-xl px-3 py-2 text-[12px] bg-amber-50 ring-1 ring-amber-200/70 text-amber-800';
+        $('saveMsg').textContent = `${data.error.message}（点顶部头像即可登录/注册）`;
+      }
       return;
     }
 
     sessionStorage.setItem(LS.admin, admin);
     configLoaded = true;
-    applyConfig({ ...data, configured: true, updated_at: '刚刚' });
+    applyConfig({ ...data, configured: true, updated_at: '刚刚', site_id: state.user?.site_id || '' });
+    if (data.scope === 'user' && state.user) {
+      state.user = { ...state.user, account_id: data.account_id, token_masked: data.token_masked, has_credentials: true };
+      renderAuthUI();
+    }
     $('apiToken').value = '';
     usageAt = 0;
     loadUsage(true); // 换了 Token，额度查询权限可能也变了
@@ -1206,7 +1740,7 @@ async function saveConfig(e) {
       showSaveMsg(data.warning, 'warn');
       toast(data.warning, 'info');
     } else {
-      showSaveMsg('配置已保存到 D1，可以开始对话了', true);
+      showSaveMsg(data.scope === 'user' ? '已保存到你的账号，可以开始对话了' : '站点默认配置已保存到 D1', true);
       toast('配置已保存', 'ok');
     }
   } catch (err) {
@@ -3132,6 +3666,9 @@ async function stitchFramesToVideo(srcs, aspect, onProgress) {
 
 async function bootstrap() {
   renderSuggestions();
+
+  // 先确认登录态：历史记录按账号分库，晚一步就会读错
+  await loadAuthMe();
   loadHistory();
 
   // 上下文轮数偏好
@@ -3188,6 +3725,36 @@ async function bootstrap() {
   $('btnDiag').addEventListener('click', runTokenDiag);
   $('btnSyncModels').addEventListener('click', syncModelsFromCloud);
   $('btnHealth').addEventListener('click', runModelHealth);
+
+  // 账号
+  setAuthTab('login');
+  $('btnAccount').addEventListener('click', openAccount);
+  $('btnAcctClose').addEventListener('click', closeAccount);
+  $('accountModal').addEventListener('click', (e) => {
+    if (e.target === $('accountModal')) closeAccount();
+  });
+  document.querySelectorAll('[data-auth-tab]').forEach((b) => {
+    b.addEventListener('click', () => setAuthTab(b.getAttribute('data-auth-tab')));
+  });
+  $('authForm').addEventListener('submit', submitAuth);
+  $('btnAcctSaveCred').addEventListener('click', saveAcctCred);
+  $('btnAcctBackup').addEventListener('click', backupCurrent);
+  $('btnChangePw').addEventListener('click', changePw);
+  $('btnLogout').addEventListener('click', doLogout);
+  $('cloudList').addEventListener('click', (e) => {
+    const r = e.target.closest('[data-cloud-restore]');
+    const d = e.target.closest('[data-cloud-del]');
+    if (r) restoreCloud(Number(r.dataset.cloudRestore));
+    if (d) deleteCloud(Number(d.dataset.cloudDel));
+  });
+  $('drawerAcctBtn').addEventListener('click', openAccount);
+  $('btnOpenAccount').addEventListener('click', () => {
+    closeSettings();
+    setTimeout(openAccount, 220);
+  });
+  $('btnExportChat').addEventListener('click', exportChat);
+  $('btnImportChat').addEventListener('click', pickImportFile);
+  $('importFile').addEventListener('change', (e) => importChatFile(e.target.files?.[0]));
 
   // 创作台（图片 / 视频）
   $('btnMedia').addEventListener('click', openMediaStage);
@@ -3266,6 +3833,7 @@ async function bootstrap() {
     if (e.key !== 'Escape') return;
     if (!$('pkModal').classList.contains('hidden')) closePKModal();
     else if (!$('debateModal').classList.contains('hidden')) closeDebateModal();
+    else if (!$('accountModal').classList.contains('hidden')) closeAccount();
   });
 
   $('btnEye').addEventListener('click', () => {

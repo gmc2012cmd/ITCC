@@ -36,7 +36,10 @@ npx wrangler deploy
 首次使用先 `npx wrangler login`。如果 `wrangler.toml` 里的 `database_name` 和你账号下的库名不一致，
 跑 `npx wrangler d1 list` 看一眼，把 `database_name` 改成实际值（`database_id` 保持你现在这个即可）。
 
-部署完打开你的域名（`update.bat` 里写的 `https://home.itcc.dpdns.org`），点右上角齿轮 → 填 Account ID + API Token → 保存 → 开聊。
+部署完打开你的域名（`update.bat` 里写的 `https://home.itcc.dpdns.org`），点右上角人头像 → 注册一个账号（**第一个注册的就是站点所有者**）→ 在「我的 Cloudflare 凭据」里填 Account ID + API Token → 保存 → 开聊。
+
+> 新表 `users` / `sessions` / `chat_log` 会由 Worker 首次请求自动创建，所以从老版本升级**不需要**再跑一遍 `schema.sql`。
+> 但建议还是跑一次上面的建表命令，表结构出问题时更好排查。
 
 **之后每次改完代码，双击 `update.bat` 即可**（自动 `git add/commit/push` + `wrangler deploy`）。首次部署仍需上面的建表命令。
 
@@ -45,19 +48,29 @@ npx wrangler deploy
 ```bash
 npx wrangler d1 execute ai_chat_db --local --file=./schema.sql
 npm run dev          # http://localhost:8787
-node scripts/selftest.mjs   # 纯逻辑自测，78 项
+node scripts/selftest.mjs   # 纯逻辑自测，182 项
 ```
 
-### 可选：给配置页加把锁
+### 可选：加两把锁
 
-不设置的话，任何打开你站点的人都能改配置（Token 仍然是打码返回的，但能被覆盖）。
-建议加一个管理口令：
+**1）凭据加密密钥（强烈建议）**
+
+```bash
+npx wrangler secret put AUTH_SECRET    # 输入一个随机串，越长越好
+```
+
+用户的 Cloudflare API Token 用 `AUTH_SECRET` 派生出的 AES-256-GCM 密钥加密后才写进 D1。
+没配也能跑（会退到一个内置串），但那等于明文入库；换掉这个 secret 后老密文解不开，用户重新填一次即可。
+
+**2）管理口令（可选）**
 
 ```bash
 npx wrangler secret put ADMIN_TOKEN     # 输入一个随机串
 ```
 
 设置后 `POST /api/config` 必须带 `x-admin-token` 头，设置页会自动出现「管理口令」输入框。
+
+> 有了账号体系之后，站点默认配置本身已经受保护了：**只有第一个注册的账号（所有者）能改**，其他人只能把凭据存进自己的账号。`ADMIN_TOKEN` 是可选的额外一道锁。
 
 ---
 
@@ -83,6 +96,22 @@ ON CONFLICT(id) DO UPDATE SET
   updated_at = excluded.updated_at;
 ```
 
+### 账号相关的三张表
+
+Worker 首次收到请求时会自动 `CREATE TABLE IF NOT EXISTS`，所以老库升级**不用手动跑 SQL**。
+
+| 表 | 作用 | 关键字段 |
+|---|---|---|
+| `users` | 账号 + 各自的 Cloudflare 凭据 | `site_id`（网站 ID，唯一、大小写不敏感）、`pw_hash`（PBKDF2）、`cf_account_id`、`cf_api_token`（AES-GCM 密文）、`role` |
+| `sessions` | 登录会话 | `token_hash`（Cookie 原文的 SHA-256）、`user_id`、`expires_at`（毫秒） |
+| `chat_log` | 聊天记录云备份 | `user_id`、`title`、`payload`（`{version, model, messages}`）、`msg_count`、`chars` |
+
+写清楚三条安全约定：
+
+- 密码只存 `pbkdf2$迭代数$盐$哈希`，任何接口都不回传、不写日志
+- `cf_api_token` 密文形态为 `v1.iv.ct`，密钥由 `AUTH_SECRET` 派生；出参一律打码成 `cfut_abcd••••wxyz`
+- Cookie 是 `HttpOnly; SameSite=Lax`，库里只存它的哈希；改密会踢掉该账号所有旧会话
+
 ---
 
 ## 三、接口
@@ -91,12 +120,69 @@ ON CONFLICT(id) DO UPDATE SET
 |---|---|---|
 | GET | `/api/models` | 模型列表（含默认模型） |
 | GET | `/api/usage` | 今日已用 Neurons + 剩余百分比（GraphQL Analytics，账号级真实数据） |
-| GET | `/api/config` | 是否已配置；`account_id` 明文返回，**Token 打码** |
-| POST | `/api/config` | 保存/更新；`api_token` 传空串表示沿用旧值 |
+| GET | `/api/config` | 当前生效的凭据来源（`scope: user/global`）；`account_id` 明文，**Token 打码** |
+| POST | `/api/config` | 保存凭据；`scope: "user"` 写自己账号，`"global"` 写站点默认（仅所有者）；`api_token` 空串 = 沿用旧值 |
 | POST | `/api/chat` | 对话（可带最近 N 轮上下文），返回 `text/event-stream` |
 | POST | `/api/debate` | 双模型辩论单轮发言 / 裁判点评，返回 SSE |
 | GET | `/api/media/models` | 图片 / 视频生成模型清单（与对话模型分开） |
 | POST | `/api/media` | 文生图 / 文生视频，**0 对话 token** |
+| GET | `/api/auth/me` | 当前登录态：`user` / `has_owner` / `registration_open` |
+| POST | `/api/auth/register` | 注册（`site_id` + `password`），成功即登录并下发 Cookie |
+| POST | `/api/auth/login` | 登录，10 分钟内同一 IP + 账号错 10 次会被挡 |
+| POST | `/api/auth/logout` | 退出，删除会话并清 Cookie |
+| POST | `/api/auth/password` | 改密码（`old_password` / `new_password`），改完踢掉所有旧会话 |
+| GET | `/api/chatlog` | 云备份列表（最近 50 份，每人最多存 20 份） |
+| POST | `/api/chatlog` | 备份当前对话（`{title, model, messages}`） |
+| GET | `/api/chatlog/:id` | 取回一份备份的完整消息 |
+| DELETE | `/api/chatlog/:id` | 删除一份备份 |
+
+### 账号体系（网站 ID + 密码）
+
+```
+注册页 ──site_id + password──▶ users 表（PBKDF2 存哈希）
+                                  │
+                          首个注册 → role=owner（站点所有者）
+                                  │
+登录 ──▶ sessions 表（存 Cookie 的 SHA-256）──▶ Set-Cookie: cfchat_sid=...; HttpOnly; SameSite=Lax
+                                  │
+以后每个 /api/chat、/api/media、/api/usage … 都先查这个 Cookie，
+拿到用户自己的 cf_account_id / cf_api_token（AES-GCM 解密）再调 Cloudflare
+```
+
+三条回落规则，保证站点不会因为加了登录而变砖：
+
+1. 未登录 → 用 `sys_config` 里的**站点默认凭据**（旧行为不变，游客照样能聊）
+2. 已登录但自己没填凭据 → 默认也回落到站点默认；把 `ALLOW_GUEST_CREDENTIALS` 设成 `"false"` 就强制各人用自己的
+3. 站点默认凭据只有 `owner` 能改（或带正确 `ADMIN_TOKEN`）；已有账号后路人改不动
+
+**第一注册即所有者**：老库升级后，请自己先注册一个账号占住 owner，再把 `REGISTRATION_OPEN` 设成 `"false"` 关掉注册。
+
+### 聊天记录：导出 / 导入 / 云备份
+
+设置抽屉里的「聊天记录」是纯前端文件操作，不登录也能用；账号弹窗里的「云端备份」需要登录。
+
+导出格式就是以后接 Agent 的输入格式（`schema: 1`）：
+
+```json
+{
+  "app": "cfchat",
+  "schema": 1,
+  "kind": "chat-transcript",
+  "exported_at": "2026-12-06T04:12:00.000Z",
+  "user": "shaohuimei",
+  "model": "@cf/meta/llama-3.1-8b-instruct",
+  "context_rounds": 4,
+  "count": 2,
+  "messages": [
+    { "role": "user", "content": "你好", "ts": 1764990000000 },
+    { "role": "assistant", "content": "在的", "model": "@cf/meta/llama-3.1-8b-instruct", "ts": 1764990003000 }
+  ],
+  "agent": { "status": "unbound", "tools": [], "system": "", "temperature": 0.7 }
+}
+```
+
+导入兼容三种来源：本站导出文件、纯 `[{role, content}]` 数组、ChatGPT 风格 `{messages: [...]}`。
+`system` 等非 user/assistant 角色会被丢掉，导入前会确认「替换当前对话」。
 
 ### POST /api/media（图片 / 视频）
 
@@ -274,6 +360,9 @@ data: {"error":{"code":"QUOTA_EXCEEDED","message":"...","detail":"..."}}
 | `MAX_CONTEXT_MSG_CHARS` | `4000` | 单条历史消息上限，超长时保头保尾截断 |
 | `REASONING_EFFORT` | `low` | 仅对 gpt-oss 生效（low/medium/high，留空=不发送）；档位越高越聪明但越吃额度 |
 | `NEURON_DAILY_LIMIT` | `10000` | 免费 Neurons 额度，用来把用量换算成「剩余百分比」；Paid 计划可以按实际配额改 |
+| `REGISTRATION_OPEN` | `true` | 是否开放注册；占住 owner 后建议改 `"false"` 关掉公开注册 |
+| `ALLOW_GUEST_CREDENTIALS` | `true` | 未登录 / 未填凭据的人是否借用站点默认凭据；`"false"` = 强制各用各的 |
+| `PBKDF2_ITER` | `10000` | 密码哈希迭代次数。免费计划 CPU 只有 10ms，别超过 10000；付费计划可调到 100000+ 更安全 |
 
 改完 `wrangler.toml` 要重新部署才生效（双击 `update.bat` 或 `npx wrangler deploy`）。
 上下文每多一轮，token 大约多一倍本轮问答量——觉得额度紧张就把默认轮数调到 2，或者直接切「无记忆」。

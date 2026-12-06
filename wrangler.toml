@@ -48,6 +48,21 @@ MAX_DEBATE_TOKENS = "640"
 # 辩论模式：裁判点评的最大 token
 MAX_JUDGE_TOKENS = "900"
 
+# ── 账号体系 ──
+# 是否开放注册（true / false）。关掉后只能由站长在 D1 里直接建账号
+REGISTRATION_OPEN = "true"
+# 未登录访客是否借用「站点默认配置」的 Cloudflare 凭据
+# true  = 游客也能直接聊（沿用旧行为）
+# false = 必须先注册并填自己的 Account ID / API Token
+ALLOW_GUEST_CREDENTIALS = "true"
+# 密码哈希迭代次数。Workers 免费计划单请求 CPU 只有 10ms，别调太高；
+# 付费计划（30s CPU）可以加到 100000 以上，安全性更好
+PBKDF2_ITER = "10000"
+
+# 敏感项请用 secret，不要写在这里：
+#   npx wrangler secret put AUTH_SECRET     ← 加密存库的 API Token 用，换掉会导致老密文失效（用户重填一次即可）
+#   npx wrangler secret put ADMIN_TOKEN     ← 可选，站点默认配置的额外口令
+
 # 日志（可选，排查 401/429 时很有用）
 [observability]
 enabled = true

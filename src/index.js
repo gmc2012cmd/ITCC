@@ -227,6 +227,37 @@ export default {
       if (url.pathname === '/api/config' && request.method === 'POST') {
         return saveConfig(request, env);
       }
+      // ── 账号 ──
+      if (url.pathname === '/api/auth/me' && request.method === 'GET') {
+        return authMe(request, env);
+      }
+      if (url.pathname === '/api/auth/register' && request.method === 'POST') {
+        return register(request, env);
+      }
+      if (url.pathname === '/api/auth/login' && request.method === 'POST') {
+        return login(request, env);
+      }
+      if (url.pathname === '/api/auth/logout' && request.method === 'POST') {
+        return logout(request, env);
+      }
+      if (url.pathname === '/api/auth/password' && request.method === 'POST') {
+        return changePassword(request, env);
+      }
+      // ── 聊天记录（云端备份）──
+      if (url.pathname === '/api/chatlog' && request.method === 'GET') {
+        return listChatLog(request, env);
+      }
+      if (url.pathname === '/api/chatlog' && request.method === 'POST') {
+        return saveChatLog(request, env);
+      }
+      if (url.pathname.startsWith('/api/chatlog/')) {
+        const id = Number(url.pathname.slice('/api/chatlog/'.length));
+        if (!Number.isInteger(id) || id <= 0) {
+          return fail(request, 'BAD_ID', '记录编号不合法。', 400);
+        }
+        if (request.method === 'GET') return getChatLog(request, env, id);
+        if (request.method === 'DELETE') return deleteChatLog(request, env, id);
+      }
       if (url.pathname === '/api/chat' && request.method === 'POST') {
         return chat(request, env);
       }
@@ -257,11 +288,13 @@ export default {
 /* --------------------------- 响应工具 --------------------------- */
 
 function corsHeaders(request) {
-  const origin = request.headers.get('Origin') || '*';
+  const origin = request.headers.get('Origin');
   return {
-    'Access-Control-Allow-Origin': origin,
-    'Access-Control-Allow-Methods': 'GET,POST,OPTIONS',
-    'Access-Control-Allow-Headers': 'Content-Type,x-admin-token',
+    'Access-Control-Allow-Origin': origin || '*',
+    'Access-Control-Allow-Methods': 'GET,POST,DELETE,OPTIONS',
+    'Access-Control-Allow-Headers': 'Content-Type,x-admin-token,Authorization',
+    // 只有真的带了 Origin 才能配 credentials（否则 * + credentials 会被浏览器判非法）
+    ...(origin ? { 'Access-Control-Allow-Credentials': 'true' } : {}),
     'Access-Control-Max-Age': '86400',
     Vary: 'Origin',
   };
@@ -286,10 +319,15 @@ function fail(request, code, message, status = 400, detail) {
 /* --------------------------- 配置读取 --------------------------- */
 
 async function readConfig(env) {
-  const row = await env.DB.prepare(
-    'SELECT account_id, api_token, updated_at FROM sys_config WHERE id = 1',
-  ).first();
-  return row || null;
+  try {
+    const row = await env.DB.prepare(
+      'SELECT account_id, api_token, updated_at FROM sys_config WHERE id = 1',
+    ).first();
+    return row || null;
+  } catch {
+    // 老库还没建 sys_config 时不要让整个站点 500
+    return null;
+  }
 }
 
 function maskToken(token) {
@@ -297,6 +335,585 @@ function maskToken(token) {
   const t = String(token);
   if (t.length <= 12) return '••••••';
   return `${t.slice(0, 8)}••••${t.slice(-4)}`;
+}
+
+/* ============================ 账号体系（D1） ============================ */
+
+/**
+ * 设计取舍：
+ *  - 密码只存 PBKDF2-SHA256 派生值，永远不回传、不打日志
+ *  - API Token 落库前用 AES-GCM 加密（密钥来自 AUTH_SECRET），返回一律打码
+ *  - 会话用随机 token，库里存它的 SHA-256，Cookie 为 HttpOnly + SameSite=Lax
+ *  - 表用 CREATE TABLE IF NOT EXISTS 自建：老库升级不用手动跑 schema.sql
+ */
+
+const SESSION_COOKIE = 'cfchat_sid';
+const SESSION_TTL_MS = 30 * 24 * 60 * 60 * 1000;
+const SITE_ID_RE = /^[A-Za-z0-9_.@-]{3,32}$/;
+const MIN_PASSWORD = 8;
+const MAX_PASSWORD = 128;
+
+const AUTH_DDL = [
+  `CREATE TABLE IF NOT EXISTS users (
+  id            INTEGER PRIMARY KEY AUTOINCREMENT,
+  site_id       TEXT NOT NULL COLLATE NOCASE UNIQUE,
+  pw_hash       TEXT NOT NULL,
+  cf_account_id TEXT,
+  cf_api_token  TEXT,
+  role          TEXT NOT NULL DEFAULT 'member',
+  created_at    TEXT NOT NULL DEFAULT (datetime('now')),
+  updated_at    TEXT NOT NULL DEFAULT (datetime('now')),
+  last_login_at TEXT
+)`,
+  `CREATE TABLE IF NOT EXISTS sessions (
+  token_hash TEXT PRIMARY KEY,
+  user_id    INTEGER NOT NULL,
+  created_at INTEGER NOT NULL,
+  expires_at INTEGER NOT NULL,
+  ua         TEXT
+)`,
+  'CREATE INDEX IF NOT EXISTS idx_sessions_user ON sessions(user_id)',
+  `CREATE TABLE IF NOT EXISTS chat_log (
+  id         INTEGER PRIMARY KEY AUTOINCREMENT,
+  user_id    INTEGER NOT NULL,
+  title      TEXT NOT NULL DEFAULT '',
+  payload    TEXT NOT NULL,
+  msg_count  INTEGER NOT NULL DEFAULT 0,
+  chars      INTEGER NOT NULL DEFAULT 0,
+  created_at TEXT NOT NULL DEFAULT (datetime('now'))
+)`,
+  'CREATE INDEX IF NOT EXISTS idx_chat_log_user ON chat_log(user_id, id DESC)',
+];
+
+let authReady = false;
+
+/** 建表只跑一次（每个 isolate 一次），失败也不阻塞主流程 */
+async function ensureAuthTables(env) {
+  if (authReady) return;
+  try {
+    await env.DB.batch(AUTH_DDL.map((sql) => env.DB.prepare(sql)));
+    authReady = true;
+  } catch (e) {
+    console.error('[auth] ddl failed', e?.message || e);
+  }
+}
+
+const TE = new TextEncoder();
+const TD = new TextDecoder();
+
+function toHex(buf) {
+  return [...new Uint8Array(buf)].map((b) => b.toString(16).padStart(2, '0')).join('');
+}
+
+async function sha256Hex(text) {
+  return toHex(await crypto.subtle.digest('SHA-256', TE.encode(String(text))));
+}
+
+function randomHex(bytes = 32) {
+  return toHex(crypto.getRandomValues(new Uint8Array(bytes)).buffer);
+}
+
+/** 等长比较，避免时序侧信道（这里同样长度的 hex，字符比较已足够） */
+function constantEq(a, b) {
+  if (typeof a !== 'string' || typeof b !== 'string' || a.length !== b.length) return false;
+  let diff = 0;
+  for (let i = 0; i < a.length; i += 1) diff |= a.charCodeAt(i) ^ b.charCodeAt(i);
+  return diff === 0;
+}
+
+async function hashPassword(env, password) {
+  // 默认压到 1 万次：Workers 免费计划单请求 CPU 只有 10ms，迭代太高会直接 1102
+  const iterations = toInt(env.PBKDF2_ITER, 10000, 1000, 300000);
+  const salt = crypto.getRandomValues(new Uint8Array(16));
+  const key = await crypto.subtle.importKey('raw', TE.encode(password), 'PBKDF2', false, ['deriveBits']);
+  const bits = await crypto.subtle.deriveBits({ name: 'PBKDF2', hash: 'SHA-256', salt, iterations }, key, 256);
+  return `pbkdf2$${iterations}$${bytesToBase64(salt)}$${bytesToBase64(new Uint8Array(bits))}`;
+}
+
+async function verifyPassword(env, password, stored) {
+  const parts = String(stored || '').split('$');
+  if (parts.length !== 4 || parts[0] !== 'pbkdf2') return false;
+  const iterations = toInt(parts[1], 10000, 1000, 300000);
+  const salt = base64ToBytes(parts[2]);
+  if (!salt) return false;
+  const key = await crypto.subtle.importKey('raw', TE.encode(String(password)), 'PBKDF2', false, ['deriveBits']);
+  const bits = await crypto.subtle.deriveBits({ name: 'PBKDF2', hash: 'SHA-256', salt, iterations }, key, 256);
+  return constantEq(bytesToBase64(new Uint8Array(bits)), parts[3]);
+}
+
+/* ------- 凭据加密：AUTH_SECRET → SHA-256 → AES-256-GCM ------- */
+
+let cachedKey = null;
+
+async function masterKey(env) {
+  // 没配 secret 时退到 ADMIN_TOKEN，再退到固定串（仅保证能跑，生产请配 AUTH_SECRET）
+  const secret = String(env.AUTH_SECRET || env.ADMIN_TOKEN || 'cfchat-local-fallback-secret');
+  if (cachedKey && cachedKey.secret === secret) return cachedKey.key;
+  const digest = await crypto.subtle.digest('SHA-256', TE.encode(`cfchat:v1:${secret}`));
+  const key = await crypto.subtle.importKey('raw', digest, 'AES-GCM', false, ['encrypt', 'decrypt']);
+  cachedKey = { secret, key };
+  return key;
+}
+
+async function encryptText(env, plain) {
+  if (!plain) return '';
+  const iv = crypto.getRandomValues(new Uint8Array(12));
+  const key = await masterKey(env);
+  const ct = await crypto.subtle.encrypt({ name: 'AES-GCM', iv }, key, TE.encode(String(plain)));
+  return `v1.${bytesToBase64(iv)}.${bytesToBase64(new Uint8Array(ct))}`;
+}
+
+async function decryptText(env, blob) {
+  const s = String(blob || '');
+  if (!s.startsWith('v1.')) return '';
+  const [, ivB64, ctB64] = s.split('.');
+  const iv = base64ToBytes(ivB64);
+  const ct = base64ToBytes(ctB64);
+  if (!iv || !ct) return '';
+  try {
+    const key = await masterKey(env);
+    const out = await crypto.subtle.decrypt({ name: 'AES-GCM', iv }, key, ct);
+    return TD.decode(out);
+  } catch {
+    // 换过 AUTH_SECRET：老密文解不开，让用户重填一次即可
+    return '';
+  }
+}
+
+/* ------- Cookie / 会话 ------- */
+
+function cookieValue(request, name) {
+  const raw = request.headers.get('Cookie') || '';
+  for (const part of raw.split(';')) {
+    const i = part.indexOf('=');
+    if (i < 0) continue;
+    if (part.slice(0, i).trim() === name) return decodeURIComponent(part.slice(i + 1).trim());
+  }
+  return '';
+}
+
+function sessionCookie(request, token, maxAgeSec) {
+  const secure = new URL(request.url).protocol === 'https:' ? '; Secure' : '';
+  return `${SESSION_COOKIE}=${encodeURIComponent(token)}; Path=/; HttpOnly; SameSite=Lax; Max-Age=${maxAgeSec}${secure}`;
+}
+
+function requestToken(request) {
+  const auth = request.headers.get('Authorization') || '';
+  if (auth.startsWith('Bearer ')) return auth.slice(7).trim();
+  return cookieValue(request, SESSION_COOKIE);
+}
+
+async function createSession(request, env, userId) {
+  const token = randomHex(32);
+  const hash = await sha256Hex(token);
+  const now = Date.now();
+  await env.DB.prepare(
+    'INSERT INTO sessions (token_hash, user_id, created_at, expires_at, ua) VALUES (?, ?, ?, ?, ?)',
+  )
+    .bind(hash, userId, now, now + SESSION_TTL_MS, String(request.headers.get('User-Agent') || '').slice(0, 200))
+    .run();
+  // 顺手清过期会话，表不会越积越长
+  try {
+    await env.DB.prepare('DELETE FROM sessions WHERE expires_at < ?').bind(now).run();
+  } catch {}
+  return token;
+}
+
+async function currentUser(request, env) {
+  const raw = requestToken(request);
+  if (!raw) return null;
+  await ensureAuthTables(env);
+  const hash = await sha256Hex(raw);
+  let row = null;
+  try {
+    row = await env.DB.prepare(
+      `SELECT u.id, u.site_id, u.cf_account_id, u.cf_api_token, u.role,
+              u.created_at, u.updated_at, u.last_login_at, s.expires_at
+         FROM sessions s JOIN users u ON u.id = s.user_id
+        WHERE s.token_hash = ? LIMIT 1`,
+    )
+      .bind(hash)
+      .first();
+  } catch {
+    return null;
+  }
+  if (!row) return null;
+  if (Number(row.expires_at) < Date.now()) {
+    try {
+      await env.DB.prepare('DELETE FROM sessions WHERE token_hash = ?').bind(hash).run();
+    } catch {}
+    return null;
+  }
+  return row;
+}
+
+/** 对外公开的账号信息：Token 一律只给打码版 */
+async function authPayload(user, env) {
+  if (!user) return null;
+  const token = await decryptText(env, user.cf_api_token);
+  return {
+    site_id: user.site_id,
+    role: user.role || 'member',
+    created_at: user.created_at || null,
+    last_login_at: user.last_login_at || null,
+    updated_at: user.updated_at || null,
+    account_id: user.cf_account_id || '',
+    token_masked: maskToken(token),
+    has_credentials: Boolean(user.cf_account_id && token),
+  };
+}
+
+/* ------- 登录失败节流（内存级，冷启动重置；够挡住脚本撞库）------- */
+
+const loginGuard = new Map();
+const LOGIN_WINDOW_MS = 10 * 60 * 1000;
+const LOGIN_MAX_FAILS = 10;
+
+function guardKey(request, siteId) {
+  const ip = request.headers.get('CF-Connecting-IP') || 'local';
+  return `${ip}|${String(siteId).toLowerCase()}`;
+}
+
+function guardBlocked(request, siteId) {
+  const rec = loginGuard.get(guardKey(request, siteId));
+  if (!rec) return 0;
+  if (Date.now() > rec.until) {
+    loginGuard.delete(guardKey(request, siteId));
+    return 0;
+  }
+  return rec.fails >= LOGIN_MAX_FAILS ? Math.ceil((rec.until - Date.now()) / 1000) : 0;
+}
+
+function guardFail(request, siteId) {
+  const key = guardKey(request, siteId);
+  const rec = loginGuard.get(key);
+  const now = Date.now();
+  if (!rec || now > rec.until) loginGuard.set(key, { fails: 1, until: now + LOGIN_WINDOW_MS });
+  else rec.fails += 1;
+  if (loginGuard.size > 2000) loginGuard.clear();
+}
+
+function guardPass(request, siteId) {
+  loginGuard.delete(guardKey(request, siteId));
+}
+
+/* ------- 响应带 Set-Cookie ------- */
+
+function jsonWith(request, body, status = 200, extra = {}) {
+  return new Response(JSON.stringify(body), {
+    status,
+    headers: {
+      'Content-Type': 'application/json; charset=utf-8',
+      'Cache-Control': 'no-store',
+      ...corsHeaders(request),
+      ...extra,
+    },
+  });
+}
+
+/* ------- 路由实现：账号 ------- */
+
+async function authMe(request, env) {
+  await ensureAuthTables(env);
+  const user = await currentUser(request, env);
+  let hasOwner = false;
+  try {
+    const row = await env.DB.prepare("SELECT COUNT(*) AS c FROM users WHERE role = 'owner'").first();
+    hasOwner = Number(row?.c || 0) > 0;
+  } catch {}
+  return json(request, {
+    ok: true,
+    enabled: true,
+    user: await authPayload(user, env),
+    has_owner: hasOwner,
+    registration_open: String(env.REGISTRATION_OPEN ?? 'true') !== 'false',
+    guest_credentials: String(env.ALLOW_GUEST_CREDENTIALS ?? 'true') !== 'false',
+  });
+}
+
+async function register(request, env) {
+  await ensureAuthTables(env);
+  if (String(env.REGISTRATION_OPEN ?? 'true') === 'false') {
+    return fail(request, 'REGISTER_CLOSED', '本站已关闭注册，请联系站长开通账号。', 403);
+  }
+
+  let body;
+  try {
+    body = await request.json();
+  } catch {
+    return fail(request, 'BAD_JSON', '请求体不是合法的 JSON。', 400);
+  }
+
+  const siteId = String(body?.site_id || '').trim();
+  const password = String(body?.password || '');
+
+  if (!SITE_ID_RE.test(siteId)) {
+    return fail(request, 'BAD_SITE_ID', '网站 ID 需 3–32 位，只能包含字母、数字、下划线、点、@ 和短横线。', 400);
+  }
+  if (password.length < MIN_PASSWORD) {
+    return fail(request, 'WEAK_PASSWORD', `密码至少 ${MIN_PASSWORD} 位。`, 400);
+  }
+  if (password.length > MAX_PASSWORD) {
+    return fail(request, 'LONG_PASSWORD', `密码最多 ${MAX_PASSWORD} 位。`, 400);
+  }
+
+  const exists = await env.DB.prepare('SELECT id FROM users WHERE site_id = ?').bind(siteId).first();
+  if (exists) {
+    return fail(request, 'SITE_ID_TAKEN', '这个网站 ID 已被注册，换个名字或直接登录。', 409);
+  }
+
+  let role = 'member';
+  try {
+    const row = await env.DB.prepare('SELECT COUNT(*) AS c FROM users').first();
+    if (Number(row?.c || 0) === 0) role = 'owner';
+  } catch {}
+
+  const hash = await hashPassword(env, password);
+  let userId = 0;
+  try {
+    const res = await env.DB.prepare(
+      `INSERT INTO users (site_id, pw_hash, role, created_at, updated_at, last_login_at)
+       VALUES (?, ?, ?, datetime('now'), datetime('now'), datetime('now'))`,
+    )
+      .bind(siteId, hash, role)
+      .run();
+    userId = Number(res?.meta?.last_row_id || 0);
+  } catch (e) {
+    // 并发注册时唯一索引会兜底
+    if (/unique|constraint/i.test(String(e?.message || e))) {
+      return fail(request, 'SITE_ID_TAKEN', '这个网站 ID 已被注册，换个名字或直接登录。', 409);
+    }
+    throw e;
+  }
+
+  const token = await createSession(request, env, userId);
+  const user = await env.DB.prepare('SELECT * FROM users WHERE id = ?').bind(userId).first();
+  return jsonWith(
+    request,
+    { ok: true, user: await authPayload(user, env), created: true, is_first: role === 'owner' },
+    200,
+    { 'Set-Cookie': sessionCookie(request, token, Math.floor(SESSION_TTL_MS / 1000)) },
+  );
+}
+
+async function login(request, env) {
+  await ensureAuthTables(env);
+
+  let body;
+  try {
+    body = await request.json();
+  } catch {
+    return fail(request, 'BAD_JSON', '请求体不是合法的 JSON。', 400);
+  }
+
+  const siteId = String(body?.site_id || '').trim();
+  const password = String(body?.password || '');
+  if (!siteId || !password) {
+    return fail(request, 'EMPTY_CREDENTIALS', '请填写网站 ID 和密码。', 400);
+  }
+
+  const blockedFor = guardBlocked(request, siteId);
+  if (blockedFor) {
+    return fail(request, 'TOO_MANY_TRIES', `尝试次数过多，请 ${Math.ceil(blockedFor / 60)} 分钟后再试。`, 429);
+  }
+
+  const user = await env.DB.prepare('SELECT * FROM users WHERE site_id = ? LIMIT 1').bind(siteId).first();
+  // 无论账号存不存在都走一次哈希，避免用响应时间探测账号是否注册过
+  const okPw = await verifyPassword(env, password, user?.pw_hash || 'pbkdf2$10000$AAAA$AAAA');
+  if (!user || !okPw) {
+    guardFail(request, siteId);
+    return fail(request, 'BAD_CREDENTIALS', '网站 ID 或密码不正确。', 401);
+  }
+
+  guardPass(request, siteId);
+  try {
+    await env.DB.prepare("UPDATE users SET last_login_at = datetime('now') WHERE id = ?").bind(user.id).run();
+  } catch {}
+
+  const token = await createSession(request, env, user.id);
+  const fresh = await env.DB.prepare('SELECT * FROM users WHERE id = ?').bind(user.id).first();
+  return jsonWith(
+    request,
+    { ok: true, user: await authPayload(fresh, env) },
+    200,
+    { 'Set-Cookie': sessionCookie(request, token, Math.floor(SESSION_TTL_MS / 1000)) },
+  );
+}
+
+async function logout(request, env) {
+  const raw = requestToken(request);
+  if (raw) {
+    try {
+      const hash = await sha256Hex(raw);
+      await env.DB.prepare('DELETE FROM sessions WHERE token_hash = ?').bind(hash).run();
+    } catch {}
+  }
+  return jsonWith(request, { ok: true }, 200, {
+    'Set-Cookie': sessionCookie(request, '', 0),
+  });
+}
+
+async function changePassword(request, env) {
+  const user = await currentUser(request, env);
+  if (!user) return fail(request, 'LOGIN_REQUIRED', '请先登录。', 401);
+
+  let body;
+  try {
+    body = await request.json();
+  } catch {
+    return fail(request, 'BAD_JSON', '请求体不是合法的 JSON。', 400);
+  }
+
+  const oldPw = String(body?.old_password || '');
+  const newPw = String(body?.new_password || '');
+  if (newPw.length < MIN_PASSWORD) return fail(request, 'WEAK_PASSWORD', `新密码至少 ${MIN_PASSWORD} 位。`, 400);
+  if (newPw.length > MAX_PASSWORD) return fail(request, 'LONG_PASSWORD', `新密码最多 ${MAX_PASSWORD} 位。`, 400);
+
+  const okPw = await verifyPassword(env, oldPw, user.pw_hash || '');
+  if (!okPw) return fail(request, 'BAD_CREDENTIALS', '当前密码不正确。', 401);
+
+  const hash = await hashPassword(env, newPw);
+  await env.DB.prepare("UPDATE users SET pw_hash = ?, updated_at = datetime('now') WHERE id = ?").bind(hash, user.id).run();
+  // 改密后踢掉所有旧会话，再发一个新 Cookie 给当前设备
+  try {
+    await env.DB.prepare('DELETE FROM sessions WHERE user_id = ?').bind(user.id).run();
+  } catch {}
+  const token = await createSession(request, env, user.id);
+  return jsonWith(request, { ok: true }, 200, {
+    'Set-Cookie': sessionCookie(request, token, Math.floor(SESSION_TTL_MS / 1000)),
+  });
+}
+
+/* ------- 路由实现：聊天记录云备份 ------- */
+
+const CLOUD_MAX_MSGS = 400;
+const CLOUD_MAX_CHARS = 400_000;
+
+async function listChatLog(request, env) {
+  const user = await currentUser(request, env);
+  if (!user) return fail(request, 'LOGIN_REQUIRED', '请先登录后再用云端备份。', 401);
+  await ensureAuthTables(env);
+  const { results } = await env.DB.prepare(
+    'SELECT id, title, msg_count, chars, created_at FROM chat_log WHERE user_id = ? ORDER BY id DESC LIMIT 50',
+  )
+    .bind(user.id)
+    .all();
+  return json(request, { ok: true, items: results || [] });
+}
+
+async function saveChatLog(request, env) {
+  const user = await currentUser(request, env);
+  if (!user) return fail(request, 'LOGIN_REQUIRED', '请先登录后再用云端备份。', 401);
+  await ensureAuthTables(env);
+
+  let body;
+  try {
+    body = await request.json();
+  } catch {
+    return fail(request, 'BAD_JSON', '请求体不是合法的 JSON。', 400);
+  }
+
+  const messages = Array.isArray(body?.messages) ? body.messages : [];
+  if (!messages.length) return fail(request, 'EMPTY_LOG', '当前没有可备份的聊天记录。', 400);
+  if (messages.length > CLOUD_MAX_MSGS) {
+    return fail(request, 'LOG_TOO_LONG', `一次最多备份 ${CLOUD_MAX_MSGS} 条消息。`, 400);
+  }
+
+  const clean = messages
+    .filter((m) => m && typeof m.content === 'string')
+    .map((m) => ({
+      role: m.role === 'user' ? 'user' : 'assistant',
+      content: m.content.slice(0, 20000),
+      model: m.model ? String(m.model).slice(0, 80) : undefined,
+      ts: m.ts || null,
+    }));
+  const chars = clean.reduce((n, m) => n + m.content.length, 0);
+  if (chars > CLOUD_MAX_CHARS) {
+    return fail(request, 'LOG_TOO_LARGE', '记录太大了（超过 40 万字），先导出成本地文件吧。', 413);
+  }
+
+  const firstUser = clean.find((m) => m.role === 'user');
+  const title = String(body?.title || firstUser?.content || '未命名对话').replace(/\s+/g, ' ').slice(0, 60);
+  const payload = JSON.stringify({ version: 1, model: body?.model || '', messages: clean });
+
+  const res = await env.DB.prepare(
+    'INSERT INTO chat_log (user_id, title, payload, msg_count, chars, created_at) VALUES (?, ?, ?, ?, ?, datetime(\'now\'))',
+  )
+    .bind(user.id, title, payload, clean.length, chars)
+    .run();
+
+  // 每人只留最近 20 份，防止无限膨胀
+  try {
+    await env.DB.prepare(
+      `DELETE FROM chat_log WHERE user_id = ? AND id NOT IN (
+         SELECT id FROM chat_log WHERE user_id = ? ORDER BY id DESC LIMIT 20
+       )`,
+    )
+      .bind(user.id, user.id)
+      .run();
+  } catch {}
+
+  return json(request, { ok: true, id: Number(res?.meta?.last_row_id || 0), title, msg_count: clean.length, chars });
+}
+
+async function getChatLog(request, env, id) {
+  const user = await currentUser(request, env);
+  if (!user) return fail(request, 'LOGIN_REQUIRED', '请先登录。', 401);
+  await ensureAuthTables(env);
+  const row = await env.DB.prepare('SELECT id, title, payload, msg_count, chars, created_at FROM chat_log WHERE id = ? AND user_id = ?')
+    .bind(id, user.id)
+    .first();
+  if (!row) return fail(request, 'NOT_FOUND', '这份记录不存在，或不属于当前账号。', 404);
+  let data = null;
+  try {
+    data = JSON.parse(row.payload);
+  } catch {}
+  return json(request, {
+    ok: true,
+    item: {
+      id: row.id,
+      title: row.title,
+      msg_count: row.msg_count,
+      chars: row.chars,
+      created_at: row.created_at,
+      messages: data?.messages || [],
+      model: data?.model || '',
+    },
+  });
+}
+
+async function deleteChatLog(request, env, id) {
+  const user = await currentUser(request, env);
+  if (!user) return fail(request, 'LOGIN_REQUIRED', '请先登录。', 401);
+  await ensureAuthTables(env);
+  await env.DB.prepare('DELETE FROM chat_log WHERE id = ? AND user_id = ?').bind(id, user.id).run();
+  return json(request, { ok: true });
+}
+
+/* ------- 凭据来源：登录用户优先，其次站点默认配置 ------- */
+
+/**
+ * 所有需要调用 Cloudflare 的接口都走这里，保证：
+ *  - 登录用户用自己的 Account ID / Token
+ *  - 未登录（或本人还没填）时回落到 sys_config，站点不至于变砖
+ *  - ALLOW_GUEST_CREDENTIALS=false 时，登录用户不借用站点默认额度
+ */
+async function resolveConfig(request, env) {
+  const user = await currentUser(request, env);
+  if (user) {
+    const token = await decryptText(env, user.cf_api_token);
+    if (user.cf_account_id && token) {
+      return { account_id: user.cf_account_id, api_token: token, scope: 'user', user, updated_at: user.updated_at };
+    }
+  }
+  const allowGuest = String(env.ALLOW_GUEST_CREDENTIALS ?? 'true') !== 'false';
+  if (!user || allowGuest) {
+    const row = await readConfig(env);
+    if (row?.api_token && row?.account_id) {
+      return { ...row, scope: 'global', user: user || null };
+    }
+  }
+  return null;
 }
 
 /* ---------------------------- 路由实现 ---------------------------- */
@@ -365,14 +982,16 @@ async function getModels(request, env) {
  * 比硬编码清单可靠。筛掉 embedding / 语音 / 图像生成等非对话任务。
  */
 async function syncModels(request, env) {
-  if (env.ADMIN_TOKEN) {
+  // 有账号体系后：登录用户用自己凭据同步自己的模型目录；纯游客仍按管理口令校验
+  const user = await currentUser(request, env);
+  if (env.ADMIN_TOKEN && !user) {
     const got = request.headers.get('x-admin-token') || '';
     if (got !== env.ADMIN_TOKEN) {
       return fail(request, 'ADMIN_REQUIRED', '管理员口令不正确，无法同步模型目录。', 401);
     }
   }
 
-  const cfg = await readConfig(env);
+  const cfg = await resolveConfig(request, env);
   if (!cfg?.api_token || !cfg?.account_id) {
     return fail(request, 'NOT_CONFIGURED', '尚未完成配置，无法同步模型目录。', 412);
   }
@@ -691,7 +1310,7 @@ async function probeModelList(cfg, models, concurrency = 6) {
  * 用于「到底哪些模型能用」这个反复踩坑的问题，比猜 ID 快得多。
  */
 async function modelHealth(request, env) {
-  const cfg = await readConfig(env);
+  const cfg = await resolveConfig(request, env);
   if (!cfg?.api_token || !cfg?.account_id) {
     return fail(request, 'NOT_CONFIGURED', '尚未完成配置，无法探测模型。', 412);
   }
@@ -729,33 +1348,27 @@ async function modelHealth(request, env) {
 }
 
 async function getConfig(request, env) {
-  const row = await readConfig(env);
+  const user = await currentUser(request, env);
+  const cfg = await resolveConfig(request, env);
+  const fallback = await readConfig(env);
   return json(request, {
     ok: true,
-    configured: Boolean(row?.api_token && row?.account_id),
-    account_id: row?.account_id || '',
-    token_masked: maskToken(row?.api_token),
-    updated_at: row?.updated_at || null,
+    configured: Boolean(cfg?.api_token && cfg?.account_id),
+    account_id: cfg?.account_id || '',
+    token_masked: maskToken(cfg?.api_token),
+    updated_at: cfg?.updated_at || null,
+    // scope=user 表示当前生效的是「你账号里保存的那份」；global 是站点默认
+    scope: cfg?.scope || 'none',
+    site_configured: Boolean(fallback?.api_token && fallback?.account_id),
+    logged_in: Boolean(user),
+    site_id: user?.site_id || '',
     // 若设置了 ADMIN_TOKEN secret，前端需在保存时带上 x-admin-token
     admin_required: Boolean(env.ADMIN_TOKEN),
-    endpoint_example: row?.account_id ? aiEndpoint(row.account_id) : '',
+    endpoint_example: cfg?.account_id ? aiEndpoint(cfg.account_id) : '',
   });
 }
 
 async function saveConfig(request, env) {
-  // 可选的管理口令：设置了 secret 才校验（防止配置页被陌生人改掉）
-  if (env.ADMIN_TOKEN) {
-    const got = request.headers.get('x-admin-token') || '';
-    if (got !== env.ADMIN_TOKEN) {
-      return fail(
-        request,
-        'ADMIN_REQUIRED',
-        '管理员口令不正确，无法修改配置（在设置页"高级"里填写）。',
-        401,
-      );
-    }
-  }
-
   let body;
   try {
     body = await request.json();
@@ -765,6 +1378,10 @@ async function saveConfig(request, env) {
 
   const accountId = String(body?.account_id || '').trim();
   const rawToken = String(body?.api_token || '').trim();
+  const user = await currentUser(request, env);
+
+  // 登录了就默认写自己的账号；显式传 scope 可以覆盖（站点默认配置用 global）
+  const scope = body?.scope === 'global' ? 'global' : body?.scope === 'user' ? 'user' : user ? 'user' : 'global';
 
   if (!/^[0-9a-f]{32}$/i.test(accountId)) {
     return fail(
@@ -775,15 +1392,78 @@ async function saveConfig(request, env) {
     );
   }
 
+  let warning;
+
+  /* ---------- 写进用户账号 ---------- */
+  if (scope === 'user') {
+    if (!user) {
+      return fail(request, 'LOGIN_REQUIRED', '请先登录，再把这套凭据保存到你的账号。', 401);
+    }
+    // 允许只改 Account ID：Token 留空则沿用旧密文解出来的值
+    const token = rawToken || (await decryptText(env, user.cf_api_token));
+    if (!token) {
+      return fail(request, 'BAD_TOKEN', '请填写 API Token（以 cfut_ 开头）。', 400);
+    }
+    if (!token.startsWith('cfut_')) {
+      warning = 'Token 不是以 cfut_ 开头，已按原样保存，请确认该 Token 具备 Workers AI 权限。';
+    }
+
+    const encrypted = await encryptText(env, token);
+    await env.DB.prepare(
+      "UPDATE users SET cf_account_id = ?, cf_api_token = ?, updated_at = datetime('now') WHERE id = ?",
+    )
+      .bind(accountId, encrypted, user.id)
+      .run();
+
+    return json(request, {
+      ok: true,
+      scope: 'user',
+      configured: true,
+      account_id: accountId,
+      token_masked: maskToken(token),
+      endpoint: aiEndpoint(accountId),
+      updated_at: '刚刚',
+      warning,
+    });
+  }
+
+  /* ---------- 写进站点默认配置 ---------- */
+  if (env.ADMIN_TOKEN) {
+    const got = request.headers.get('x-admin-token') || '';
+    if (got !== env.ADMIN_TOKEN) {
+      return fail(
+        request,
+        'ADMIN_REQUIRED',
+        '管理员口令不正确，无法修改配置（在设置页"高级"里填写）。',
+        401,
+      );
+    }
+  } else {
+    // 已经有账号之后，站点默认配置只允许所有者改，避免路人把全站配置覆盖掉
+    await ensureAuthTables(env);
+    let userCount = 0;
+    try {
+      const row = await env.DB.prepare('SELECT COUNT(*) AS c FROM users').first();
+      userCount = Number(row?.c || 0);
+    } catch {}
+    if (userCount > 0 && (!user || user.role !== 'owner')) {
+      return fail(
+        request,
+        'OWNER_REQUIRED',
+        '站点默认配置只有所有者能改。你可以在「账号」里保存自己的 Cloudflare 凭据，不影响使用。',
+        403,
+      );
+    }
+  }
+
   const existing = await readConfig(env);
   // 允许只改 Account ID：Token 留空则沿用旧值
-  let token = rawToken || existing?.api_token || '';
+  const token = rawToken || existing?.api_token || '';
   if (!token) {
     return fail(request, 'BAD_TOKEN', '请填写 API Token（以 cfut_ 开头）。', 400);
   }
 
-  let warning;
-  if (!token.startsWith('cfut_')) {
+  if (!token.startsWith('cfut_') && !warning) {
     // 按需求校验前缀，但不硬拦：真实环境里 Token 形态可能不同
     warning = 'Token 不是以 cfut_ 开头，已按原样保存，请确认该 Token 具备 Workers AI 权限。';
   }
@@ -801,6 +1481,7 @@ async function saveConfig(request, env) {
 
   return json(request, {
     ok: true,
+    scope: 'global',
     configured: true,
     account_id: accountId,
     token_masked: maskToken(token),
@@ -825,7 +1506,7 @@ async function getUsage(request, env) {
   // 即使查不到，也要把上限告诉前端：前端可以退回"本地 token 记账估算"
   const limit = toInt(env.NEURON_DAILY_LIMIT, DEFAULT_NEURON_LIMIT, 1, 100000000);
 
-  const cfg = await readConfig(env);
+  const cfg = await resolveConfig(request, env);
   if (!cfg?.api_token || !cfg?.account_id) {
     return json(
       request,
@@ -1000,7 +1681,7 @@ async function getUsage(request, env) {
  * 每一项返回 { ok, code, detail }，前端据此渲染成表格，用户无需翻控制台。
  */
 async function usageDiag(request, env) {
-  const cfg = await readConfig(env);
+  const cfg = await resolveConfig(request, env);
   if (!cfg?.api_token || !cfg?.account_id) {
     return json(
       request,
@@ -1337,12 +2018,12 @@ async function chat(request, env) {
   }
 
   /* 2. 读配置 */
-  const cfg = await readConfig(env);
+  const cfg = await resolveConfig(request, env);
   if (!cfg?.api_token || !cfg?.account_id) {
     return fail(
       request,
       'NOT_CONFIGURED',
-      '尚未完成配置。请点击右上角"设置"，填写 Cloudflare Account ID 和 API Token。',
+      '还没有可用的 Cloudflare 凭据。点右上角头像登录，在「账号」里填 Account ID 与 API Token（未登录也可在设置里存站点默认配置）。',
       412,
     );
   }
@@ -1527,9 +2208,9 @@ async function debate(request, env) {
     return fail(request, 'NO_CONTENT', '还没有足够的发言记录，无法评审。', 400);
   }
 
-  const cfg = await readConfig(env);
+  const cfg = await resolveConfig(request, env);
   if (!cfg?.api_token || !cfg?.account_id) {
-    return fail(request, 'NOT_CONFIGURED', '尚未完成配置。请先在"设置"里填写 Account ID 与 API Token。', 412);
+    return fail(request, 'NOT_CONFIGURED', '还没有可用的 Cloudflare 凭据。点右上角头像登录后，在「账号」里填 Account ID 与 API Token。', 412);
   }
 
   const askedModel = String(body?.model || '');
@@ -1813,9 +2494,9 @@ async function generateMedia(request, env) {
     return fail(request, 'BAD_JSON', '请求体不是合法的 JSON。', 400);
   }
 
-  const cfg = await readConfig(env);
+  const cfg = await resolveConfig(request, env);
   if (!cfg?.api_token || !cfg?.account_id) {
-    return fail(request, 'NOT_CONFIGURED', '尚未完成配置。请先在"设置"里填写 Account ID 与 API Token。', 412);
+    return fail(request, 'NOT_CONFIGURED', '还没有可用的 Cloudflare 凭据。点右上角头像登录后，在「账号」里填 Account ID 与 API Token。', 412);
   }
 
   const wantKind = body?.kind === 'video' ? 'video' : 'image';

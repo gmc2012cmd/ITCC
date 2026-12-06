@@ -46,6 +46,169 @@ const env = {
   ASSETS: { fetch: async () => new Response('static', { status: 200 }) },
 };
 
+/* ---------------- 假的 D1（带 users / sessions / chat_log） ---------------- */
+function makeAuthDB() {
+  const db = { users: [], sessions: [], logs: [], sys: null, seqUser: 0, seqLog: 0 };
+  const norm = (sql) => String(sql).replace(/\s+/g, ' ').trim();
+
+  return {
+    _db: db,
+    prepare(rawSql) {
+      const sql = norm(rawSql);
+      const self = { args: [] };
+      self.bind = (...a) => {
+        self.args = a;
+        return self;
+      };
+
+      self.first = async () => {
+        if (/^CREATE/i.test(sql)) return null;
+        if (/FROM users WHERE role = 'owner'/i.test(sql)) return { c: db.users.filter((u) => u.role === 'owner').length };
+        if (/SELECT COUNT\(\*\) AS c FROM users$/i.test(sql)) return { c: db.users.length };
+        if (/SELECT id FROM users WHERE site_id = \?/i.test(sql)) {
+          const u = db.users.find((x) => x.site_id.toLowerCase() === String(self.args[0]).toLowerCase());
+          return u ? { id: u.id } : null;
+        }
+        if (/SELECT \* FROM users WHERE site_id = \?/i.test(sql)) {
+          return db.users.find((x) => x.site_id.toLowerCase() === String(self.args[0]).toLowerCase()) || null;
+        }
+        if (/SELECT \* FROM users WHERE id = \?/i.test(sql)) {
+          return db.users.find((x) => x.id === Number(self.args[0])) || null;
+        }
+        if (/FROM sessions s JOIN users u/i.test(sql)) {
+          const s = db.sessions.find((x) => x.token_hash === self.args[0]);
+          if (!s) return null;
+          const u = db.users.find((x) => x.id === s.user_id);
+          return u ? { ...u, expires_at: s.expires_at } : null;
+        }
+        if (/FROM chat_log WHERE id = \?/i.test(sql)) {
+          return db.logs.find((x) => x.id === Number(self.args[0]) && x.user_id === Number(self.args[1])) || null;
+        }
+        if (/FROM sys_config/i.test(sql)) return db.sys;
+        return null;
+      };
+
+      self.all = async () => {
+        if (/FROM chat_log WHERE user_id = \?/i.test(sql)) {
+          const items = db.logs
+            .filter((x) => x.user_id === Number(self.args[0]))
+            .sort((a, b) => b.id - a.id)
+            .slice(0, 50)
+            .map((x) => ({
+              id: x.id,
+              title: x.title,
+              msg_count: x.msg_count,
+              chars: x.chars,
+              created_at: x.created_at,
+            }));
+          return { results: items };
+        }
+        return { results: [] };
+      };
+
+      self.run = async () => {
+        if (/^CREATE/i.test(sql)) return { success: true };
+
+        if (/INSERT INTO users/i.test(sql)) {
+          const [site_id, pw_hash, role] = self.args;
+          const row = {
+            id: ++db.seqUser,
+            site_id,
+            pw_hash,
+            role,
+            cf_account_id: null,
+            cf_api_token: null,
+            created_at: '2026-12-06 03:00:00',
+            updated_at: '2026-12-06 03:00:00',
+            last_login_at: '2026-12-06 03:00:00',
+          };
+          db.users.push(row);
+          return { success: true, meta: { last_row_id: row.id } };
+        }
+
+        if (/INSERT INTO sessions/i.test(sql)) {
+          const [token_hash, user_id, created_at, expires_at, ua] = self.args;
+          db.sessions.push({ token_hash, user_id, created_at, expires_at, ua });
+          return { success: true };
+        }
+        if (/DELETE FROM sessions WHERE token_hash/i.test(sql)) {
+          db.sessions = db.sessions.filter((x) => x.token_hash !== self.args[0]);
+          return { success: true };
+        }
+        if (/DELETE FROM sessions WHERE expires_at/i.test(sql)) {
+          db.sessions = db.sessions.filter((x) => x.expires_at >= Number(self.args[0]));
+          return { success: true };
+        }
+        if (/DELETE FROM sessions WHERE user_id/i.test(sql)) {
+          db.sessions = db.sessions.filter((x) => x.user_id !== Number(self.args[0]));
+          return { success: true };
+        }
+
+        if (/UPDATE users SET cf_account_id/i.test(sql)) {
+          const u = db.users.find((x) => x.id === Number(self.args[2]));
+          if (u) {
+            u.cf_account_id = self.args[0];
+            u.cf_api_token = self.args[1];
+            u.updated_at = '刚刚';
+          }
+          return { success: true };
+        }
+        if (/UPDATE users SET pw_hash/i.test(sql)) {
+          const u = db.users.find((x) => x.id === Number(self.args[1]));
+          if (u) u.pw_hash = self.args[0];
+          return { success: true };
+        }
+        if (/UPDATE users SET last_login_at/i.test(sql)) {
+          const u = db.users.find((x) => x.id === Number(self.args[0]));
+          if (u) u.last_login_at = '2026-12-06 04:00:00';
+          return { success: true };
+        }
+
+        if (/INSERT INTO chat_log/i.test(sql)) {
+          const [user_id, title, payload, msg_count, chars] = self.args;
+          const row = {
+            id: ++db.seqLog,
+            user_id: Number(user_id),
+            title,
+            payload,
+            msg_count,
+            chars,
+            created_at: '2026-12-06 05:00:00',
+          };
+          db.logs.push(row);
+          // 只留最近 20 份
+          const mine = db.logs.filter((x) => x.user_id === row.user_id).sort((a, b) => b.id - a.id);
+          for (const extra of mine.slice(20)) db.logs = db.logs.filter((x) => x !== extra);
+          return { success: true, meta: { last_row_id: row.id } };
+        }
+        if (/DELETE FROM chat_log WHERE user_id = \? AND id NOT IN/i.test(sql)) {
+          const mine = db.logs.filter((x) => x.user_id === Number(self.args[0])).sort((a, b) => b.id - a.id);
+          for (const extra of mine.slice(20)) db.logs = db.logs.filter((x) => x !== extra);
+          return { success: true };
+        }
+        if (/DELETE FROM chat_log WHERE id = \?/i.test(sql)) {
+          const id = Number(self.args[0]);
+          const uid = Number(self.args[1]);
+          db.logs = db.logs.filter((x) => !(x.id === id && x.user_id === uid));
+          return { success: true };
+        }
+
+        if (/INSERT INTO sys_config/i.test(sql)) {
+          db.sys = { account_id: self.args[0], api_token: self.args[1], updated_at: '2026-12-06 06:00:00' };
+          return { success: true };
+        }
+        return { success: true };
+      };
+
+      return self;
+    },
+    batch: async (stmts) => {
+      for (const s of stmts) await s.run();
+      return [];
+    },
+  };
+}
+
 /* ---------------- 假的上游 ---------------- */
 let lastUpstream = null;
 
@@ -943,6 +1106,206 @@ console.log('\n[14] 图像 / 视频生成 /api/media');
   );
   const j2 = await r2.json();
   check('未配置 → 412 NOT_CONFIGURED', r2.status === 412 && j2.error?.code === 'NOT_CONFIGURED');
+}
+
+console.log('\n[15] 账号：注册 / 登录 / 会话');
+{
+  const authEnv = { ...env, DB: makeAuthDB(), PBKDF2_ITER: '10000' };
+  const authCall = (path, opts = {}) =>
+    worker.fetch(new Request('https://x.dev' + path, opts), authEnv, {});
+  const cookieOf = (res) => String(res.headers.get('Set-Cookie') || '').split(';')[0];
+  const postJson = (path, body, cookie) =>
+    authCall(path, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', ...(cookie ? { Cookie: cookie } : {}) },
+      body: JSON.stringify(body),
+    });
+
+  let j = await (await authCall('/api/auth/me')).json();
+  check('未登录时 /api/auth/me 返回 user=null', j.ok === true && j.user === null);
+  check('还没账号时 has_owner=false', j.has_owner === false);
+  check('默认开放注册', j.registration_open === true);
+
+  let r = await postJson('/api/auth/register', { site_id: 'ab', password: 'password123' });
+  check('网站 ID 太短 → BAD_SITE_ID', r.status === 400 && (await r.json()).error?.code === 'BAD_SITE_ID');
+
+  r = await postJson('/api/auth/register', { site_id: 'owner_site', password: '123' });
+  check('弱密码 → WEAK_PASSWORD', r.status === 400 && (await r.json()).error?.code === 'WEAK_PASSWORD');
+
+  r = await postJson('/api/auth/register', { site_id: 'owner_site', password: 'password123' });
+  j = await r.json();
+  check('首个小号注册成功', r.status === 200 && j.ok === true && j.user?.site_id === 'owner_site');
+  check('首个账号自动成为所有者', j.user?.role === 'owner' && j.is_first === true);
+  check('注册后下发会话 Cookie', /cfchat_sid=[0-9a-f]{32}/.test(cookieOf(r)));
+  const ownerCookie = cookieOf(r);
+
+  j = await (await authCall('/api/auth/me', { headers: { Cookie: ownerCookie } })).json();
+  check('带 Cookie 能取回当前账号', j.user?.site_id === 'owner_site');
+  check('有账号后 has_owner=true', j.has_owner === true);
+
+  r = await postJson('/api/auth/register', { site_id: 'OWNER_SITE', password: 'password123' });
+  check('重复网站 ID（大小写不敏感）→ 409', r.status === 409);
+
+  r = await postJson('/api/auth/register', { site_id: 'member_site', password: 'password456' });
+  j = await r.json();
+  const memberCookie = cookieOf(r);
+  check('第二个账号是成员', j.user?.role === 'member' && j.is_first === false);
+
+  r = await postJson('/api/auth/login', { site_id: 'member_site', password: 'wrong-pass' });
+  j = await r.json();
+  check('密码错误 → 401 BAD_CREDENTIALS', r.status === 401 && j.error?.code === 'BAD_CREDENTIALS');
+
+  r = await postJson('/api/auth/login', { site_id: 'member_site', password: 'password456' });
+  j = await r.json();
+  check('密码正确可登录并换新 Cookie', r.status === 200 && j.ok === true && /cfchat_sid=/.test(cookieOf(r)));
+  const memberCookie2 = cookieOf(r);
+  check('每次登录换一个会话 token', memberCookie2 !== memberCookie);
+
+  r = await postJson('/api/auth/password', { old_password: 'password456', new_password: 'password789' });
+  check('未登录不能改密码 → 401', r.status === 401);
+
+  r = await postJson('/api/auth/password', { old_password: 'nope', new_password: 'password789' }, memberCookie2);
+  check('旧密码不对 → 401', r.status === 401);
+
+  r = await postJson('/api/auth/password', { old_password: 'password456', new_password: 'password789' }, memberCookie2);
+  check('旧密码正确可改密', r.status === 200 && (await r.json()).ok === true);
+  const afterPwCookie = cookieOf(r);
+
+  j = await (await authCall('/api/auth/me', { headers: { Cookie: memberCookie2 } })).json();
+  check('改密后旧会话失效', j.user === null);
+  j = await (await authCall('/api/auth/me', { headers: { Cookie: afterPwCookie } })).json();
+  check('改密后新下发的 Cookie 可用', j.user?.site_id === 'member_site');
+
+  r = await postJson('/api/auth/login', { site_id: 'member_site', password: 'password789' });
+  check('新密码可登录', r.status === 200 && (await r.json()).ok === true);
+
+  r = await postJson('/api/auth/logout', {}, ownerCookie);
+  check('退出登录成功', r.status === 200 && /cfchat_sid=;/.test(String(r.headers.get('Set-Cookie') || 'cfchat_sid=;')));
+  j = await (await authCall('/api/auth/me', { headers: { Cookie: ownerCookie } })).json();
+  check('退出后会话立刻失效', j.user === null);
+
+  // 后面几节还要用 owner 身份，重新登录拿一个新的 Cookie
+  r = await postJson('/api/auth/login', { site_id: 'owner_site', password: 'password123' });
+  const ownerCookie2 = cookieOf(r);
+  check('重新登录可继续使用', r.status === 200 && /cfchat_sid=/.test(ownerCookie2));
+
+  // 下面几节继续用这个库，把会话留起来
+  globalThis.__AUTH__ = {
+    env: authEnv,
+    ownerCookie: ownerCookie2,
+    memberCookie: cookieOf(await postJson('/api/auth/login', { site_id: 'member_site', password: 'password789' })),
+  };
+}
+
+console.log('\n[16] 凭据：按账号隔离 + 游客回落');
+{
+  const { env: authEnv, ownerCookie } = globalThis.__AUTH__;
+  const authCall = (path, opts = {}) => worker.fetch(new Request('https://x.dev' + path, opts), authEnv, {});
+  const postJson = (path, body, cookie) =>
+    authCall(path, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', ...(cookie ? { Cookie: cookie } : {}) },
+      body: JSON.stringify(body),
+    });
+  const ACC = 'aaaaaaaabbbbbbbbccccccccdddddddd';
+  const GACC = '11112222333344445555666677778888';
+
+  let r = await postJson('/api/config', { account_id: ACC, api_token: 'cfut_usertoken1', scope: 'user' });
+  check('未登录不能把凭据写进账号 → 401', r.status === 401 && (await r.json()).error?.code === 'LOGIN_REQUIRED');
+
+  r = await postJson('/api/config', { account_id: ACC, api_token: 'cfut_usertoken1', scope: 'user' }, ownerCookie);
+  let j = await r.json();
+  check('登录后凭据写进自己的账号', r.status === 200 && j.ok === true && j.scope === 'user');
+  check('返回的 Token 一律打码', /^cfut_use••••/.test(j.token_masked || ''), j.token_masked);
+
+  j = await (await authCall('/api/config', { headers: { Cookie: ownerCookie } })).json();
+  check('GET /api/config 显示 scope=user', j.scope === 'user' && j.account_id === ACC && j.logged_in === true);
+  check('站点默认配置还没写', j.site_configured === false);
+
+  // 真发一次对话，看用的是不是这个账号
+  globalThis.__MODE__ = 'openai-stream';
+  r = await authCall('/api/chat', {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json', Cookie: ownerCookie },
+    body: JSON.stringify({ message: '你好', model: '@cf/meta/llama-3.1-8b-instruct' }),
+  });
+  check('登录用户对话正常', r.status === 200);
+  check('上游用的是用户自己的 Account ID', String(lastUpstream?.url || '').includes(`/accounts/${ACC}/`));
+
+  // 成员没填凭据，此时站点默认也是空的
+  r = await postJson('/api/chat', { message: '你好' }, globalThis.__AUTH__.memberCookie);
+  j = await r.json();
+  check('成员没凭据 → 412 NOT_CONFIGURED', r.status === 412 && j.error?.code === 'NOT_CONFIGURED');
+
+  r = await postJson('/api/config', { account_id: GACC, api_token: 'cfut_globaltoken', scope: 'global' }, globalThis.__AUTH__.memberCookie);
+  check('非所有者改站点默认 → 403 OWNER_REQUIRED', r.status === 403 && (await r.json()).error?.code === 'OWNER_REQUIRED');
+
+  r = await postJson('/api/config', { account_id: GACC, api_token: 'cfut_globaltoken', scope: 'global' }, ownerCookie);
+  j = await r.json();
+  check('所有者可以写站点默认', r.status === 200 && j.ok === true && j.scope === 'global');
+
+  r = await postJson('/api/chat', { message: '你好' }, globalThis.__AUTH__.memberCookie);
+  check('成员此时回落到站点默认凭据', r.status === 200 && String(lastUpstream?.url || '').includes(`/accounts/${GACC}/`));
+
+  // 关掉游客回落
+  const strictEnv = { ...authEnv, ALLOW_GUEST_CREDENTIALS: 'false' };
+  const strictCall = (path, opts = {}) => worker.fetch(new Request('https://x.dev' + path, opts), strictEnv, {});
+  r = await strictCall('/api/chat', {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json', Cookie: globalThis.__AUTH__.memberCookie },
+    body: JSON.stringify({ message: '你好' }),
+  });
+  j = await r.json();
+  check('ALLOW_GUEST_CREDENTIALS=false 时不再借用站点额度', r.status === 412 && j.error?.code === 'NOT_CONFIGURED');
+
+  globalThis.__MODE__ = 'normal';
+}
+
+console.log('\n[17] 聊天记录：云端备份 / 恢复 / 权限');
+{
+  const { env: authEnv, ownerCookie, memberCookie } = globalThis.__AUTH__;
+  const authCall = (path, opts = {}) => worker.fetch(new Request('https://x.dev' + path, opts), authEnv, {});
+  const withCookie = (cookie) => ({ 'Content-Type': 'application/json', Cookie: cookie });
+  const msgs = [
+    { role: 'user', content: '帮我写个冒泡排序', ts: 1 },
+    { role: 'assistant', content: '好的，代码如下……', model: '@cf/meta/llama-3.1-8b-instruct', ts: 2 },
+    { role: 'user', content: '改成降序', ts: 3 },
+  ];
+
+  let r = await authCall('/api/chatlog');
+  check('未登录读云备份 → 401', r.status === 401);
+
+  r = await authCall('/api/chatlog', { method: 'POST', headers: withCookie(ownerCookie), body: JSON.stringify({ messages: [] }) });
+  check('空记录 → EMPTY_LOG', r.status === 400 && (await r.json()).error?.code === 'EMPTY_LOG');
+
+  r = await authCall('/api/chatlog', {
+    method: 'POST',
+    headers: withCookie(ownerCookie),
+    body: JSON.stringify({ title: '排序题', model: '@cf/meta/llama-3.1-8b-instruct', messages: msgs }),
+  });
+  let j = await r.json();
+  const logId = j.id;
+  check('备份成功并返回消息数', r.status === 200 && j.ok === true && j.msg_count === 3);
+  check('标题按用户给的保存', j.title === '排序题');
+
+  j = await (await authCall('/api/chatlog', { headers: { Cookie: ownerCookie } })).json();
+  check('列表能查到这份备份', j.ok === true && j.items.length >= 1 && j.items[0].id === logId);
+
+  j = await (await authCall(`/api/chatlog/${logId}`, { headers: { Cookie: ownerCookie } })).json();
+  check('取回的消息逐条一致', j.item?.messages?.length === 3 && j.item.messages[2].content === '改成降序');
+  check('保留模型字段与时间戳', j.item.messages[1].model === '@cf/meta/llama-3.1-8b-instruct' && j.item.messages[0].ts === 1);
+
+  r = await authCall(`/api/chatlog/${logId}`, { headers: { Cookie: memberCookie } });
+  check('别人的备份读不到 → 404', r.status === 404);
+
+  r = await authCall(`/api/chatlog/${logId}`, { method: 'DELETE', headers: { Cookie: memberCookie } });
+  j = await (await authCall('/api/chatlog', { headers: { Cookie: ownerCookie } })).json();
+  check('别人删不掉自己的备份', j.items.length >= 1);
+
+  r = await authCall(`/api/chatlog/${logId}`, { method: 'DELETE', headers: { Cookie: ownerCookie } });
+  check('自己可以删除备份', r.status === 200 && (await r.json()).ok === true);
+  j = await (await authCall('/api/chatlog', { headers: { Cookie: ownerCookie } })).json();
+  check('删除后列表为空', j.items.length === 0);
 }
 
 console.log(`\n结果：${pass} 通过，${fail} 失败\n`);
