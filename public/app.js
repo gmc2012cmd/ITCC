@@ -2077,6 +2077,8 @@ async function runAgent(resumeSteps = 0) {
   setStatus('Agent 执行中…');
 
   let finished = false;
+  let stall = 0; // 连续无进展步数：到阈值就强制收尾，别让模型空转烧 token
+  let lastReadText = ''; // 最近一次 read_page 读到的正文，用来兜底产出结论
   try {
     for (let n = startAt + 1; n <= agentState.maxSteps; n++) {
       if (agentState.controller.signal.aborted) break;
@@ -2146,6 +2148,29 @@ async function runAgent(resumeSteps = 0) {
       }
       agentState.steps.push({ tool, args, result: JSON.stringify(result).slice(0, 1200) });
       card.setResult(result);
+
+      // 无进展检测：区分「真在推进」和「原地空转」
+      const isFind = tool === 'find';
+      const isRead = tool === 'read_page';
+      if (isRead && result && typeof result.text === 'string') lastReadText = result.text;
+      const findFailed = isFind && (!result || result.ok === false || !result.count);
+      const readEmpty = isRead && (!result || !result.text);
+      if (findFailed || readEmpty) {
+        stall++;
+      } else {
+        stall = 0;
+      }
+
+      // 连续空转 3 次：直接收尾，用已读到的内容兜底，不再等模型想通
+      if (stall >= 3) {
+        card.setNote('连续几次没进展，自动收尾', 'ok');
+        const answer = lastReadText
+          ? `已读到的页面内容如下，直接给你结论：\n\n${String(lastReadText).slice(0, 1500)}`
+          : '页面里没找到可进一步操作的内容，任务到此为止。';
+        agentAnswer(answer);
+        finished = true;
+        break;
+      }
 
       if (result && result.navigating) {
         const url = String(result.url || '');

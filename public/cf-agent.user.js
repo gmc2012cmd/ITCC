@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         CF Chat Agent · 浏览器操作员
 // @namespace    https://ai.itcc.dpdns.org/
-// @version      1.0.3
+// @version      1.0.4
 // @description  在任意网页上召唤一个能读页面、点按钮、填表单的 AI Agent（由你的 CF Chat 站点提供推理）
 // @author       ITCC
 // @match        http://*/*
@@ -674,6 +674,8 @@
     if (run) return;
     const steps = [];
     let hopped = false; // 已把任务交接出去：收尾时不能把续跑数据删掉
+    let stall = 0; // 连续无进展步数：到阈值强制收尾，别让模型空转烧 token
+    let lastReadText = ''; // 最近一次 read_page 读到的正文，兜底产出结论
     run = { goal, steps, controller: new AbortController() };
     elBtnGo.disabled = true;
     elBtnStop.disabled = false;
@@ -756,6 +758,23 @@
         const tail = result.ok === false ? `✗ ${result.error || '失败'}` : summary(result);
         const line = addLog(result.ok === false ? 'err' : '', '结果', '', tail);
         line.querySelector('.t').style.display = 'none';
+
+        // 无进展检测：区分「真在推进」和「原地空转」
+        if (tool === 'read_page' && result && typeof result.text === 'string') lastReadText = result.text;
+        const findFailed = tool === 'find' && (!result || result.ok === false || !result.count);
+        const readEmpty = tool === 'read_page' && (!result || !result.text);
+        if (findFailed || readEmpty) stall++;
+        else stall = 0;
+
+        // 连续空转 3 次：直接收尾，用已读到的内容兜底
+        if (stall >= 3) {
+          addLog('done', '自动收尾', '', '连续几次没进展，把已读到的内容直接给你');
+          const answer = lastReadText
+            ? `已读到的页面内容：\n\n${String(lastReadText).slice(0, 1500)}`
+            : '页面里没找到可进一步操作的内容，任务到此为止。';
+          addLog('done', '结论', '', answer);
+          break;
+        }
 
         if (result.navigating) {
           hopped = true;
@@ -908,6 +927,8 @@
     elGoal.value = goal;
     if (run) return;
     let hopped = false;
+    let stall = 0;
+    let lastReadText = '';
     run = { goal, steps, controller: new AbortController() };
     elBtnGo.disabled = true;
     elBtnStop.disabled = false;
@@ -953,6 +974,18 @@
         }
         steps.push({ tool, args, result: JSON.stringify(result).slice(0, 1200) });
         addLog(result.ok === false ? 'err' : '', '结果', '', result.ok === false ? `✗ ${result.error}` : summary(result));
+
+        if (tool === 'read_page' && result && typeof result.text === 'string') lastReadText = result.text;
+        const findFailed = tool === 'find' && (!result || result.ok === false || !result.count);
+        const readEmpty = tool === 'read_page' && (!result || !result.text);
+        if (findFailed || readEmpty) stall++;
+        else stall = 0;
+        if (stall >= 3) {
+          addLog('done', '自动收尾', '', '连续几次没进展，把已读到的内容直接给你');
+          addLog('done', '结论', '', lastReadText ? `已读到的页面内容：\n\n${String(lastReadText).slice(0, 1500)}` : '页面里没找到可进一步操作的内容，任务到此为止。');
+          break;
+        }
+
         if (result.navigating) {
           hopped = true;
           const h = handoff(result.url, goal, steps);

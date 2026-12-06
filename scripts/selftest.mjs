@@ -1567,7 +1567,15 @@ console.log('\n[17] Agent 可见性 / 空结果策略');
   check('脚本据此认出本站并记住域名', /meta\[name="cf-chat"\]/.test(us) && /set\(K\.base, origin\)/.test(us));
   check('manifest.site 用请求域名而不是硬编码', /site: new URL\(request\.url\)\.origin/.test(src));
   check('脚本 @connect 包含 ai 与 home 两个域名', /@connect\s+ai\.itcc\.dpdns\.org/.test(us) && /@connect\s+home\.itcc\.dpdns\.org/.test(us));
-  check('脚本 @version 已升到 1.0.3', /@version\s+1\.0\.3/.test(us));
+  check('脚本 @version 已升到 1.0.4', /@version\s+1\.0\.4/.test(us));
+
+  // 防死循环：模型空转时前端强制收尾
+  const appJs = readFileSync(new URL('../public/app.js', import.meta.url), 'utf8');
+  check('站内引擎有 stall 无进展检测', /let stall = 0/.test(appJs) && /stall >= 3/.test(appJs));
+  check('油猴引擎同样有 stall 检测（两份一致）', /let stall = 0/.test(us) && /stall >= 3/.test(us));
+  check('收尾时用已读正文兜底', /lastReadText/.test(appJs) && /lastReadText/.test(us));
+  check('提示词禁止自创目标（别去找评论）', /不要自己发明新目标/.test(src));
+  check('提示词要求早 done 别空转', /宁可早一步 done/.test(src));
 }
 
 console.log(`\n结果：${pass} 通过，${fail} 失败\n`);

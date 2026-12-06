@@ -1031,7 +1031,10 @@ ${AGENT_TOOL_DOC}
 6. 不点「删除 / 支付 / 下单 / 注销 / 退订」这类破坏性按钮，除非目标明确要求。
 7. find 同一个词最多试两次。两次都没有，就认定这个页面没有你要的元素：改用 read_page 看全页，或者直接 done，在 answer 里说清这页缺什么、建议用户去哪。
 8. 「搜索框 / 输入框」不一定叫 input：也可能是 textarea 或 contenteditable。按文字找不到时，用 selector 直接试 textarea、input，而不是反复 find 同一个词。
-9. 报告结果时只写页面里真实看到的内容，不要编造标题、数字或链接。`;
+9. 报告结果时只写页面里真实看到的内容，不要编造标题、数字或链接。
+10. 【最重要】只围绕用户的「目标」做事，不要自己发明新目标。比如目标是「总结这篇文章」，就不要去找什么「评论」「点赞数」，直接 read_page 拿到正文就 done。
+11. 同一个动作连续做了 2 次都没进展，就停止重复：read_page 已经读到了正文，就把它整理成答案 done，不要再回头 find。宁可早一步 done 给出「已读到的内容」，也不要空转把步数烧完。
+12. done 的 answer 必须是给用户的完整中文结论，直接复述/总结你已经从 read_page 拿到的正文；没有拿到任何内容时才说明「没读到」。`;
 
 function agentKeyFromRequest(request) {
   const auth = request.headers.get('Authorization') || '';
