@@ -202,6 +202,7 @@ export default {
 
     if (!url.pathname.startsWith('/api/')) {
       // 交给静态资源（public 目录）
+      // 注意：命中静态文件时请求不会进 Worker，所以 .user.js 的响应头要写在 public/_headers 里
       return env.ASSETS.fetch(request);
     }
 

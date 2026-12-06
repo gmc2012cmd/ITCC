@@ -3,6 +3,7 @@
  * 运行：node scripts/selftest.mjs
  */
 import worker from '../src/index.js';
+import { readFileSync } from 'node:fs';
 
 /* 1×1 透明 PNG：验证"上游直接回二进制"这条路径的最小样本 */
 const PNG_1PX_B64 =
@@ -1494,6 +1495,46 @@ console.log('\n[19] Agent 密钥：生成 / 跨站调用 / 撤销');
   const list2 = await (await acall('/api/agent/keys', { headers: { Cookie: ownerCookie } })).json();
   check('列表里标记为已撤销', list2.keys[0].revoked === true);
   delete globalThis.__MODE__;
+}
+
+/* ---------------- 油猴脚本「一键安装」---------------- */
+console.log('\n[16] 油猴脚本安装通道');
+{
+  const read = (p) => readFileSync(new URL(p, import.meta.url), 'utf8');
+  const headers = read('../public/_headers');
+  const html = read('../public/index.html');
+  const appSrc = read('../public/app.js');
+  const script = read('../public/cf-agent.user.js');
+
+  // 静态资源命中时请求不进 Worker，所以响应头只能写在 _headers 里
+  const block = /^\/cf-agent\.user\.js\n((?:[ \t]+.+\n)+)/m.exec(headers)?.[1] || '';
+  check('_headers 里有 /cf-agent.user.js 规则', Boolean(block));
+  check(
+    '脚本以 JS 类型返回（否则 Chrome 直接下载）',
+    /Content-Type:\s*text\/javascript/.test(block),
+    `实际：${block.trim().split('\n')[1] || '无'}`,
+  );
+  check(
+    '没有 Content-Disposition: attachment（有就只会下载，油猴拦不到）',
+    !/Content-Disposition/i.test(headers),
+  );
+  check('no-cache：改脚本后用户装到的是新版', /max-age=0/.test(block) && /must-revalidate/.test(block));
+
+  // Tampermonkey 靠 URL 以 .user.js 结尾识别，所以路径不能加 ?v=
+  check('安装地址不带查询串', !/\?v=/.test(appSrc) && !/user\.js\?/.test(html));
+  check('脚本文件名以 .user.js 结尾', /\.user\.js$/.test('cf-agent.user.js'));
+  check('脚本 @match 覆盖任意站点（跨站才可用）', /@match\s+https:\/\/\*\/\*/.test(script));
+  check('脚本声明了本站 @connect', /@connect\s+home\.itcc\.dpdns\.org/.test(script));
+
+  // 前端：主按钮必须是「打开新标签」，带 download 的只能当备用
+  check('安装面板有一键安装按钮', /id="btnInstallScript"/.test(html));
+  check(
+    '一键安装是 button 而不是带 download 的链接',
+    /<button id="btnInstallScript"/.test(html) && !/<a[^>]*id="btnInstallScript"[^>]*download/.test(html),
+  );
+  check('前端用 window.open 打开安装页', /win = window\.open\(url, '_blank'\)/.test(appSrc));
+  check('状态徽标随桥接更新', /function refreshInstallState/.test(appSrc));
+  check('三个浏览器商店入口都在', (html.match(/microsoftedge\.microsoft\.com|chromewebstore\.google\.com|addons\.mozilla\.org/g) || []).length >= 3);
 }
 
 console.log(`\n结果：${pass} 通过，${fail} 失败\n`);

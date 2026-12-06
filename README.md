@@ -16,7 +16,8 @@
 │  ├─ index.html          # 聊天界面 + 上下文选择 + 设置抽屉
 │  ├─ app.js              # SSE 打字机 / Markdown / 上下文拼装 / 配置保存
 │  ├─ agent-core.js       # Agent 引擎（页面内版）：把工具调用映射成真实 DOM 操作
-│  └─ cf-agent.user.js    # 油猴脚本：任意网页注入同一个引擎 + 悬浮面板
+│  ├─ cf-agent.user.js    # 油猴脚本：任意网页注入同一个引擎 + 悬浮面板
+│  └─ _headers            # 静态资源响应头（让 .user.js 可被油猴直接安装）
 ├─ update.bat             # 一键更新：git push + wrangler deploy（勿删）
 └─ scripts/selftest.mjs   # 离线自测（不部署、不耗额度）
 ```
@@ -151,6 +152,14 @@ Worker 首次收到请求时会自动 `CREATE TABLE IF NOT EXISTS`，所以老�
 |---|---|---|
 | 站内 | `public/agent-core.js`（页面内引擎） | 顶栏 `Agent` → 写目标 → 开始；只能操作本站页面 |
 | 任意网页 | `public/cf-agent.user.js`（油猴脚本） | 装脚本 → 右下角 `◈` → 填 Agent 密钥 → 开始 |
+
+**装脚本**：顶栏 `Agent` → `装到浏览器` → 面板里分三步，第 2 步的「⚡ 一键安装脚本」会新开一个标签页，
+由油猴自己弹出安装界面（装完刷新本页，右侧状态徽标会变绿）。扩展选 **Tampermonkey（篡改猴）**，
+国内 Chrome 应用商店常打不开，用 **Edge 版**最省事；Firefox 装同名扩展；`Violentmonkey`（暴力猴）也兼容。
+
+> 安装按钮必须走「新标签页打开 `.user.js`」而不是 `download`：带 `download` 时浏览器只会保存文件，
+> 油猴拦不到导航就不会弹安装页。响应头（`Content-Type: text/javascript`、不加附件标记）写在
+> `public/_headers` 里——静态资源命中文件时请求不会进 Worker，写在 Worker 里不生效。
 
 循环在浏览器里跑：每一步把「目标 + 页面摘要 + 最近 5 步轨迹」发到 `/api/agent`，模型回一个 JSON
 `{"thought","tool","args"}` 或 `{"done":true,"answer"}`，前端解析后交给引擎执行，结果再回灌下一步。

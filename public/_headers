@@ -1,0 +1,11 @@
+# Cloudflare Workers 静态资源响应头（与 Pages 的 _headers 语法一致）
+# 只有命中静态文件才生效；Worker 自己生成的响应（/api/*）不受影响。
+
+# 油猴脚本必须能被浏览器「安装」而不是「下载」：
+#  - Content-Type 要是 JS
+#  - 不能出现强制下载的响应头（附件标记会让扩展拦不到导航）
+#  - Cache-Control 用 max-age=0 + must-revalidate，改脚本后用户下次点就拿到新版
+/cf-agent.user.js
+  Content-Type: text/javascript; charset=utf-8
+  Cache-Control: public, max-age=0, must-revalidate
+  X-Content-Type-Options: nosniff

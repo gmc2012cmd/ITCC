@@ -1780,20 +1780,21 @@ function agentBridge() {  const b = window.__CF_AGENT_BRIDGE__;
 
 function refreshAgentBridge() {
   const el = $('agentBridgeState');
-  if (!el) return;
-  const b = agentBridge();
-  if (!b) {
-    el.textContent = '引擎未加载';
-    el.className = 'rounded bg-rose-50 px-1 py-0.5 font-mono text-[10px] font-semibold text-rose-700 ring-1 ring-rose-200';
-    return;
+  if (el) {
+    const b = agentBridge();
+    if (!b) {
+      el.textContent = '引擎未加载';
+      el.className = 'rounded bg-rose-50 px-1 py-0.5 font-mono text-[10px] font-semibold text-rose-700 ring-1 ring-rose-200';
+    } else if (b.kind === 'userscript') {
+      el.textContent = '油猴已接管';
+      el.className = 'rounded bg-emerald-50 px-1 py-0.5 font-mono text-[10px] font-semibold text-emerald-700 ring-1 ring-emerald-200';
+    } else {
+      el.textContent = '仅本站页面';
+      el.className = 'rounded bg-white px-1 py-0.5 font-mono text-[10px] font-semibold text-ink ring-1 ring-line';
+    }
   }
-  if (b.kind === 'userscript') {
-    el.textContent = '油猴已接管';
-    el.className = 'rounded bg-emerald-50 px-1 py-0.5 font-mono text-[10px] font-semibold text-emerald-700 ring-1 ring-emerald-200';
-  } else {
-    el.textContent = '仅本站页面';
-    el.className = 'rounded bg-white px-1 py-0.5 font-mono text-[10px] font-semibold text-ink ring-1 ring-line';
-  }
+  // 桥接一变，安装面板的「已安装」徽标也要跟着变
+  refreshInstallState();
 }
 
 function renderAgentPresets() {
@@ -2272,8 +2273,78 @@ async function copyAgentScript() {
     await navigator.clipboard.writeText(text);
     toast('脚本源码已复制，去油猴里新建脚本粘贴', 'ok');
   } catch {
-    toast('复制失败，直接用「下载脚本」', 'error');
+    toast('复制失败，直接用「下载文件」', 'error');
   }
+}
+
+/**
+ * 油猴脚本在当前页跑没跑。
+ * 页面 JS 没有权限枚举浏览器扩展，唯一可靠的信号是脚本注入的桥接对象——
+ * 所以这里的「未检测到」也可能是「装了但被停用 / 只在别的域生效」，文案上别说死。
+ */
+function hasUserscript() {
+  const b = window.__CF_AGENT_BRIDGE__;
+  return Boolean(b && typeof b.call === 'function');
+}
+
+/** 同步安装面板上的两个状态徽标 */
+function refreshInstallState() {
+  const installed = hasUserscript();
+  const badge = $('agentInstallState');
+  if (badge) {
+    badge.textContent = installed ? '已安装' : '未安装';
+    badge.className = installed
+      ? 'shrink-0 rounded-full bg-emerald-50 px-2 py-0.5 text-[10.5px] font-medium text-emerald-700 ring-1 ring-emerald-200'
+      : 'shrink-0 rounded-full bg-surface-mute px-2 py-0.5 text-[10.5px] font-medium text-ink-mute';
+  }
+  const state = $('scriptState');
+  if (state) {
+    state.textContent = installed ? '运行中' : '未检测到';
+    state.className = installed
+      ? 'rounded bg-emerald-50 px-1.5 py-0.5 font-mono text-[10px] font-semibold text-emerald-700 ring-1 ring-emerald-200'
+      : 'rounded bg-white px-1.5 py-0.5 font-mono text-[10px] font-semibold text-ink-mute ring-1 ring-line';
+  }
+  const hint = $('installHint');
+  if (installed && hint) hint.classList.add('hidden');
+}
+
+/**
+ * 一键安装：新标签页打开 .user.js，让油猴自己接管弹出安装页。
+ * 关键是不能带 download 属性、也不能走 fetch——那样只会下载文件，扩展拦不到导航。
+ */
+function installAgentScript() {
+  const hint = $('installHint');
+  if (hint) hint.classList.add('hidden');
+  const url = new URL('./cf-agent.user.js', location.href).href;
+  const wasInstalled = hasUserscript();
+
+  let win = null;
+  try {
+    // 别加 'noopener' 特性参数：部分浏览器会让它返回 null，害得下面误判成"被拦截"
+    win = window.open(url, '_blank');
+  } catch {}
+  if (win) {
+    // 打开后再断开引用，等价于 noopener
+    try {
+      win.opener = null;
+    } catch {}
+  }
+
+  if (!win) {
+    toast('新窗口被拦了，允许弹窗后再点一次，或用下面的链接', 'info');
+    if (hint) hint.classList.remove('hidden');
+    return;
+  }
+
+  toast(wasInstalled ? '已打开安装页，可在这里更新脚本' : '已打开安装页，点油猴弹窗里的「安装」', 'ok');
+
+  // 脚本是 @run-at document-idle，装完也不会立刻生效；
+  // 3 秒后还没桥接就多半是没装扩展，把引导亮出来
+  setTimeout(refreshInstallState, 1200);
+  setTimeout(() => {
+    refreshInstallState();
+    if (!hasUserscript() && hint) hint.classList.remove('hidden');
+  }, 3200);
 }
 
 /* ------- 跨页续跑：goto 会让页面重载，现场存在 localStorage ------- */
@@ -4588,6 +4659,12 @@ function bindEvents() {
   $('btnAgentInstall').addEventListener('click', () => {
     $('agentInstall').classList.toggle('hidden');
     refreshAgentBridge();
+  });
+  $('btnInstallScript')?.addEventListener('click', installAgentScript);
+  $('btnCheckInstall')?.addEventListener('click', () => {
+    refreshAgentBridge();
+    const ok = hasUserscript();
+    toast(ok ? '脚本已经在运行了，去右下角点「◈」' : '还没检测到脚本，先装扩展再回来装一次', ok ? 'ok' : 'info');
   });
   $('btnAgentGenKey').addEventListener('click', genAgentKey);
   $('btnAgentCopyScript').addEventListener('click', copyAgentScript);

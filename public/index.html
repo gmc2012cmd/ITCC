@@ -315,29 +315,89 @@
       </div>
 
       <div id="agentInstall" class="mb-4 hidden rounded-2xl bg-surface p-4 ring-1 ring-line">
-        <div class="text-[13px] font-semibold text-ink">油猴脚本 · 让 Agent 能操作任何网页</div>
-        <p class="mt-1.5 text-[11.5px] leading-relaxed text-ink-mute">
-          本站的 Agent 只能操作这个页面。装上脚本后，右下角会多一个「◈」按钮，在任意网页都能用同一套工具。
-          脚本需要一枚 Agent 密钥（不暴露你的 Cloudflare Token，可随时撤销）。
-        </p>
-        <ol class="mt-2.5 space-y-1 text-[11.5px] leading-relaxed text-ink-soft">
-          <li>1. 安装 <span class="font-medium text-ink">Tampermonkey</span>（油猴）扩展</li>
-          <li>2. 下载并安装下面的 <span class="font-mono text-[11px] text-ink">cf-agent.user.js</span></li>
-          <li>3. 在这里生成密钥，粘到脚本面板的设置里</li>
-        </ol>
-        <div class="mt-3 flex flex-wrap items-center gap-2">
-          <a href="./cf-agent.user.js" download="cf-agent.user.js"
-            class="rounded-lg bg-ink px-3 py-1.5 text-[11.5px] font-medium text-white transition hover:bg-ink/80">下载脚本</a>
-          <button id="btnAgentCopyScript" type="button"
-            class="rounded-lg bg-surface-mute px-3 py-1.5 text-[11.5px] font-medium text-ink transition hover:bg-line">复制脚本源码</button>
-          <button id="btnAgentGenKey" type="button"
-            class="rounded-lg bg-surface-mute px-3 py-1.5 text-[11.5px] font-medium text-ink transition hover:bg-line">生成 Agent 密钥</button>
+        <div class="flex items-start justify-between gap-2">
+          <div class="text-[13px] font-semibold text-ink">油猴脚本 · 让 Agent 能操作任何网页</div>
+          <span id="agentInstallState"
+            class="shrink-0 rounded-full bg-surface-mute px-2 py-0.5 text-[10.5px] font-medium text-ink-mute">未安装</span>
         </div>
-        <div id="agentKeyBox" class="mt-2.5 hidden rounded-xl bg-surface-soft px-3 py-2">
-          <div class="text-[11px] text-ink-mute">这串只显示一次，粘到油猴面板的「⚙」里：</div>
-          <div class="mt-1 flex items-center gap-2">
-            <code id="agentKeyText" class="min-w-0 flex-1 truncate font-mono text-[11.5px] text-ink"></code>
-            <button id="btnAgentCopyKey" type="button" class="shrink-0 rounded-md bg-white px-2 py-1 text-[11px] font-medium text-ink ring-1 ring-line">复制</button>
+        <p class="mt-1.5 text-[11.5px] leading-relaxed text-ink-mute">
+          本站的 Agent 只能操作这个页面。装上脚本后右下角会多一个「◈」按钮，在任意网页都能用同一套工具。
+          脚本只需要一枚 Agent 密钥，读不到你的 Cloudflare Token，可随时撤销。
+        </p>
+
+        <!-- ① 扩展 -->
+        <div class="mt-3 rounded-xl bg-surface-soft px-3 py-2.5">
+          <div class="flex items-center gap-2">
+            <span class="flex h-5 w-5 shrink-0 items-center justify-center rounded-full bg-ink text-[10px] font-semibold text-white">1</span>
+            <span class="text-[12.5px] font-medium text-ink">先装油猴扩展</span>
+          </div>
+          <p class="mt-1 text-[11px] leading-relaxed text-ink-mute">
+            推荐 <span class="font-medium text-ink">Tampermonkey（篡改猴）</span>。国内 Chrome 应用商店常常打不开，
+            用 Edge 版最省事；Firefox 用户装同名的那个即可。
+          </p>
+          <div class="mt-1.5 flex flex-wrap items-center gap-1.5">
+            <a href="https://microsoftedge.microsoft.com/addons/detail/tampermonkey/iikmkjmpaadaobahmlepeloendndfphd"
+              target="_blank" rel="noopener noreferrer"
+              class="rounded-md bg-ink px-2 py-1 text-[11px] font-medium text-white transition hover:bg-ink/80">Edge 版</a>
+            <a href="https://chromewebstore.google.com/detail/tampermonkey/dhdgffkkebhmkfjojejmpbldmpobfkfo"
+              target="_blank" rel="noopener noreferrer"
+              class="rounded-md bg-white px-2 py-1 text-[11px] font-medium text-ink ring-1 ring-line transition hover:bg-surface-mute">Chrome 版</a>
+            <a href="https://addons.mozilla.org/firefox/addon/tampermonkey/"
+              target="_blank" rel="noopener noreferrer"
+              class="rounded-md bg-white px-2 py-1 text-[11px] font-medium text-ink ring-1 ring-line transition hover:bg-surface-mute">Firefox 版</a>
+            <a href="https://violentmonkey.github.io/get-it/"
+              target="_blank" rel="noopener noreferrer"
+              class="rounded-md bg-white px-2 py-1 text-[11px] font-medium text-ink-mute ring-1 ring-line transition hover:bg-surface-mute">暴力猴（备选）</a>
+          </div>
+        </div>
+
+        <!-- ② 脚本 -->
+        <div class="mt-2 rounded-xl bg-surface-soft px-3 py-2.5">
+          <div class="flex items-center gap-2">
+            <span class="flex h-5 w-5 shrink-0 items-center justify-center rounded-full bg-ink text-[10px] font-semibold text-white">2</span>
+            <span class="text-[12.5px] font-medium text-ink">装脚本</span>
+            <span id="scriptState"
+              class="rounded bg-white px-1.5 py-0.5 font-mono text-[10px] font-semibold text-ink-mute ring-1 ring-line">未检测到</span>
+          </div>
+          <p class="mt-1 text-[11px] leading-relaxed text-ink-mute">
+            装好扩展后回到这里点下面这个按钮，油猴会自己弹安装页，点「安装」就行。
+          </p>
+          <div class="mt-2 flex flex-wrap items-center gap-1.5">
+            <button id="btnInstallScript" type="button"
+              class="rounded-lg bg-ink px-3 py-1.5 text-[11.5px] font-semibold text-white transition hover:bg-ink/80">⚡ 一键安装脚本</button>
+            <button id="btnCheckInstall" type="button"
+              class="rounded-lg bg-white px-2.5 py-1.5 text-[11.5px] font-medium text-ink ring-1 ring-line transition hover:bg-surface-mute">检测一下</button>
+            <button id="btnAgentCopyScript" type="button"
+              class="rounded-lg bg-surface-mute px-2.5 py-1.5 text-[11.5px] font-medium text-ink transition hover:bg-line">复制源码</button>
+            <a href="./cf-agent.user.js" download="cf-agent.user.js"
+              class="rounded-lg bg-surface-mute px-2.5 py-1.5 text-[11.5px] font-medium text-ink-mute transition hover:bg-line">下载文件</a>
+          </div>
+          <div id="installHint" class="mt-2 hidden rounded-lg bg-amber-50 px-2.5 py-2 text-[11px] leading-relaxed text-amber-800 ring-1 ring-amber-200">
+            <div><span class="font-medium">没弹出安装页？</span>说明浏览器里还没装油猴，或者它被停用了。先点上面「Edge 版」装好扩展，再回来点一次这个按钮。</div>
+            <div class="mt-1"><span class="font-medium">装完脚本记得刷新本页</span>——脚本是在页面加载时注入的，不刷新右边那个状态不会变绿。</div>
+            <div class="mt-1">还是不行就直接在当页打开：<a href="./cf-agent.user.js" class="font-medium underline">cf-agent.user.js</a></div>
+          </div>
+        </div>
+
+        <!-- ③ 密钥 -->
+        <div class="mt-2 rounded-xl bg-surface-soft px-3 py-2.5">
+          <div class="flex items-center gap-2">
+            <span class="flex h-5 w-5 shrink-0 items-center justify-center rounded-full bg-ink text-[10px] font-semibold text-white">3</span>
+            <span class="text-[12.5px] font-medium text-ink">配密钥</span>
+          </div>
+          <p class="mt-1 text-[11px] leading-relaxed text-ink-mute">
+            打开任意网页，点右下角的「◈」展开面板，再点面板上的「⚙」把密钥粘进去。一枚密钥可以多台设备共用。
+          </p>
+          <div class="mt-2 flex flex-wrap items-center gap-1.5">
+            <button id="btnAgentGenKey" type="button"
+              class="rounded-lg bg-white px-2.5 py-1.5 text-[11.5px] font-medium text-ink ring-1 ring-line transition hover:bg-surface-mute">生成 Agent 密钥</button>
+          </div>
+          <div id="agentKeyBox" class="mt-2 hidden rounded-xl bg-white px-3 py-2 ring-1 ring-line">
+            <div class="text-[11px] text-ink-mute">这串只显示一次，粘到油猴面板的「⚙」里：</div>
+            <div class="mt-1 flex items-center gap-2">
+              <code id="agentKeyText" class="min-w-0 flex-1 truncate font-mono text-[11.5px] text-ink"></code>
+              <button id="btnAgentCopyKey" type="button" class="shrink-0 rounded-md bg-white px-2 py-1 text-[11px] font-medium text-ink ring-1 ring-line">复制</button>
+            </div>
           </div>
         </div>
       </div>
