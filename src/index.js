@@ -258,6 +258,26 @@ export default {
         if (request.method === 'GET') return getChatLog(request, env, id);
         if (request.method === 'DELETE') return deleteChatLog(request, env, id);
       }
+      // ── 浏览器 Agent ──
+      if (url.pathname === '/api/agent/tools' && request.method === 'GET') {
+        return agentManifest(request);
+      }
+      if (url.pathname === '/api/agent' && request.method === 'POST') {
+        return agentStep(request, env);
+      }
+      if (url.pathname === '/api/agent/keys' && request.method === 'GET') {
+        return listAgentKeys(request, env);
+      }
+      if (url.pathname === '/api/agent/keys' && request.method === 'POST') {
+        return createAgentKey(request, env);
+      }
+      if (url.pathname.startsWith('/api/agent/keys/') && request.method === 'DELETE') {
+        const id = Number(url.pathname.slice('/api/agent/keys/'.length));
+        if (!Number.isInteger(id) || id <= 0) {
+          return fail(request, 'BAD_ID', '密钥编号不合法。', 400);
+        }
+        return revokeAgentKey(request, env, id);
+      }
       if (url.pathname === '/api/chat' && request.method === 'POST') {
         return chat(request, env);
       }
@@ -383,6 +403,18 @@ const AUTH_DDL = [
   created_at TEXT NOT NULL DEFAULT (datetime('now'))
 )`,
   'CREATE INDEX IF NOT EXISTS idx_chat_log_user ON chat_log(user_id, id DESC)',
+  // Agent 密钥：给油猴脚本跨站调用 /api/agent 用（Cookie 跨站带不过去）
+  `CREATE TABLE IF NOT EXISTS agent_keys (
+  id           INTEGER PRIMARY KEY AUTOINCREMENT,
+  user_id      INTEGER NOT NULL,
+  name         TEXT NOT NULL DEFAULT '',
+  key_hash     TEXT NOT NULL UNIQUE,
+  prefix       TEXT NOT NULL DEFAULT '',
+  created_at   TEXT NOT NULL DEFAULT (datetime('now')),
+  last_used_at TEXT,
+  revoked      INTEGER NOT NULL DEFAULT 0
+)`,
+  'CREATE INDEX IF NOT EXISTS idx_agent_keys_user ON agent_keys(user_id, id DESC)',
 ];
 
 let authReady = false;
@@ -519,11 +551,10 @@ async function createSession(request, env, userId) {
   return token;
 }
 
-async function currentUser(request, env) {
-  const raw = requestToken(request);
-  if (!raw) return null;
+async function userBySession(token, env) {
+  if (!token || token.startsWith(AGENT_KEY_PREFIX)) return null;
   await ensureAuthTables(env);
-  const hash = await sha256Hex(raw);
+  const hash = await sha256Hex(token);
   let row = null;
   try {
     row = await env.DB.prepare(
@@ -545,6 +576,43 @@ async function currentUser(request, env) {
     return null;
   }
   return row;
+}
+
+/** Agent 密钥（cfag_ 开头）→ 对应用户；撤销后立刻失效 */
+async function userByAgentKey(request, env) {
+  const key = agentKeyFromRequest(request);
+  if (!key) return null;
+  await ensureAuthTables(env);
+  const hash = await sha256Hex(key);
+  let row = null;
+  try {
+    row = await env.DB.prepare(
+      `SELECT u.id, u.site_id, u.cf_account_id, u.cf_api_token, u.role,
+              u.created_at, u.updated_at, u.last_login_at, k.id AS key_id
+         FROM agent_keys k JOIN users u ON u.id = k.user_id
+        WHERE k.key_hash = ? AND k.revoked = 0 LIMIT 1`,
+    )
+      .bind(hash)
+      .first();
+  } catch {
+    return null;
+  }
+  if (!row) return null;
+  try {
+    await env.DB.prepare('UPDATE agent_keys SET last_used_at = datetime(\'now\') WHERE id = ?')
+      .bind(row.key_id)
+      .run();
+  } catch {}
+  return row;
+}
+
+async function currentUser(request, env) {
+  const raw = requestToken(request);
+  if (raw && !raw.startsWith(AGENT_KEY_PREFIX)) {
+    const row = await userBySession(raw, env);
+    if (row) return row;
+  }
+  return userByAgentKey(request, env);
 }
 
 /** 对外公开的账号信息：Token 一律只给打码版 */
@@ -916,7 +984,276 @@ async function resolveConfig(request, env) {
   return null;
 }
 
+/* ======================= 浏览器 Agent（工具协议） ======================= */
+
+const AGENT_KEY_PREFIX = 'cfag_';
+const DEFAULT_AGENT_STEP_TOKENS = 700; // 一步只输出一个小 JSON，给多了纯浪费
+const DEFAULT_AGENT_STEPS = 10; // 一轮任务最多几步
+const AGENT_MAX_STEPS = 16; // 硬上限：防止死循环把钱烧完
+const AGENT_TRACE_KEEP = 5; // 只带最近 5 步，越早的越没用
+const AGENT_RESULT_CHARS = 600; // 单步结果回灌上限
+const AGENT_OBS_CHARS = 3000; // read_page 返回正文上限
+
+/**
+ * 工具清单是「前后端 + 油猴」三方共用的契约。
+ * 名字一旦改了，public/agent-core.js 和 public/cf-agent.user.js 必须同步。
+ */
+const AGENT_TOOLS = [
+  { name: 'read_page', args: { max: 'int?' }, desc: '读当前页标题 + 可见文字（按钮、链接、正文都在里面）' },
+  { name: 'find', args: { text: 'str?', selector: 'str?', limit: 'int?' }, desc: '找元素，返回序号 i、标签、文字、是否可点；后面 click/type 用 i' },
+  { name: 'click', args: { i: 'int?', text: 'str?', selector: 'str?' }, desc: '点击元素（按序号或文字匹配）' },
+  { name: 'type', args: { i: 'int?', selector: 'str?', text: 'str', submit: 'bool?' }, desc: '往输入框/文本域填字，submit=1 时顺带回车' },
+  { name: 'press', args: { key: 'str' }, desc: '按一个键：Enter / Escape / Tab / ArrowDown' },
+  { name: 'scroll', args: { to: 'str', amount: 'int?' }, desc: '滚动：top / bottom / up / down' },
+  { name: 'goto', args: { url: 'str' }, desc: '跳转到新网址（会重新加载页面）' },
+  { name: 'wait', args: { ms: 'int?', selector: 'str?' }, desc: '等一会儿，或等某元素出现（最多 8 秒）' },
+];
+
+const AGENT_TOOL_DOC = AGENT_TOOLS.map((t) => `${t.name}{${Object.entries(t.args).map(([k, v]) => `${k}:${v}`).join(',')}} = ${t.desc}`).join('\n');
+
+const AGENT_SYSTEM = `你是浏览器操作员。每一步只输出一个 JSON 对象，除此之外不要输出任何字符。
+
+可用工具（args 里的 ? 表示可省略）：
+${AGENT_TOOL_DOC}
+
+输出格式：
+{"thought":"一句话说明为什么这么做","tool":"工具名","args":{...}}
+任务完成时输出：
+{"thought":"...","done":true,"answer":"给用户的中文结论"}
+
+硬性规则：
+1. 只能输出 JSON，不要 markdown、不要代码块、不要额外解释。
+2. 不知道元素在哪，就先 find 按文字找；拿到 i 再用 click / type 的 i 字段，别猜 CSS 选择器。
+3. 一次只做一个动作，等结果回来再决定下一步。
+4. 页面信息已经够回答目标，立刻 done —— 不要为了多走几步而乱点。
+5. 碰到登录、验证码、支付、实名，直接 done 并说明需要人工处理。
+6. 不点「删除 / 支付 / 下单 / 注销 / 退订」这类破坏性按钮，除非目标明确要求。`;
+
+function agentKeyFromRequest(request) {
+  const auth = request.headers.get('Authorization') || '';
+  if (!auth.startsWith('Bearer ')) return '';
+  const key = auth.slice(7).trim();
+  return key.startsWith(AGENT_KEY_PREFIX) ? key : '';
+}
+
+function agentManifest(request) {
+  return json(request, {
+    ok: true,
+    version: 1,
+    tools: AGENT_TOOLS,
+    limits: {
+      steps: DEFAULT_AGENT_STEPS,
+      max_steps: AGENT_MAX_STEPS,
+      step_tokens: DEFAULT_AGENT_STEP_TOKENS,
+      goal_chars: 600,
+      observation_chars: AGENT_OBS_CHARS,
+      trace_keep: AGENT_TRACE_KEEP,
+    },
+    // 油猴脚本据此判断「当前页面是不是本站」
+    site: 'https://home.itcc.dpdns.org',
+  });
+}
+
+/** 收敛前端回传的执行轨迹：只认已知工具，单条结果截断 */
+function normalizeAgentSteps(input) {
+  if (!Array.isArray(input)) return [];
+  const out = [];
+  for (const s of input.slice(-AGENT_MAX_STEPS)) {
+    if (!s || typeof s.tool !== 'string') continue;
+    const tool = AGENT_TOOLS.some((t) => t.name === s.tool) ? s.tool : String(s.tool).slice(0, 24);
+    const args = s.args && typeof s.args === 'object' ? s.args : {};
+    out.push({
+      tool,
+      args,
+      result: String(s.result ?? '').slice(0, AGENT_RESULT_CHARS * 2),
+    });
+  }
+  return out;
+}
+
+function agentTrace(steps) {
+  if (!steps.length) return '（还没有执行任何动作）';
+  return steps
+    .slice(-AGENT_TRACE_KEEP)
+    .map((s, i) => {
+      let a = '';
+      try {
+        a = JSON.stringify(s.args || {});
+      } catch {
+        a = '{}';
+      }
+      return `${i + 1}. ${s.tool}(${a.slice(0, 160)}) → ${String(s.result || '').slice(0, AGENT_RESULT_CHARS) || '(空)'}`;
+    })
+    .join('\n');
+}
+
+/** 单步推理：给模型目标 + 页面信息 + 最近轨迹，让它决定下一个动作 */
+async function agentStep(request, env) {
+  let body;
+  try {
+    body = await request.json();
+  } catch {
+    return fail(request, 'BAD_JSON', '请求体不是合法的 JSON。', 400);
+  }
+
+  const goal = String(body?.goal || '').trim();
+  if (!goal) return fail(request, 'EMPTY_GOAL', '请先写清要让 Agent 做什么。', 400);
+  if (goal.length > 600) return fail(request, 'TOO_LONG', `目标太长（${goal.length} 字），600 字以内即可。`, 400);
+
+  const askedModel = String(body?.model || '');
+  const model = MODEL_IDS.has(askedModel) || /^@cf\/[\w./-]+$/.test(askedModel) ? askedModel : DEFAULT_MODEL;
+
+  const steps = normalizeAgentSteps(body?.steps);
+  const maxSteps = toInt(body?.max_steps, DEFAULT_AGENT_STEPS, 1, AGENT_MAX_STEPS);
+  const n = steps.length + 1;
+
+  const cfg = await resolveConfig(request, env);
+
+  // 带了 cfag_ 密钥就必须真有效：无效时不能静默回落到站点默认额度
+  if (agentKeyFromRequest(request) && !cfg?.user) {
+    return fail(
+      request,
+      'BAD_AGENT_KEY',
+      'Agent 密钥无效或已撤销。去站点「账号 → Agent 接入」重新生成一枚。',
+      401,
+    );
+  }
+
+  if (!cfg?.api_token || !cfg?.account_id) {
+    return fail(
+      request,
+      'NOT_CONFIGURED',
+      '还没有可用的 Cloudflare 凭据。先登录，在「账号」里填 Account ID 与 API Token。',
+      412,
+    );
+  }
+
+  const page = body?.page && typeof body.page === 'object' ? body.page : {};
+  const pageLine = `${String(page.title || '(无标题)').slice(0, 120)} — ${String(page.url || '').slice(0, 300)}`;
+
+  const ask = `目标：${goal}
+
+当前页面：${pageLine}
+
+最近的动作：
+${agentTrace(steps)}
+
+这是第 ${n} 步（最多 ${maxSteps} 步）。请输出下一个动作的 JSON。`;
+
+  const reasoning = isReasoningModel(model);
+  const stepTokens = toInt(env.AGENT_STEP_TOKENS, DEFAULT_AGENT_STEP_TOKENS, 200, 4000);
+  // 推理模型的思维链也算在 max_tokens 里，给它留够，否则正文空
+  const maxOut = reasoning ? Math.max(stepTokens, 1600) : stepTokens;
+
+  const payload = {
+    model,
+    messages: [
+      { role: 'system', content: AGENT_SYSTEM },
+      { role: 'user', content: ask },
+    ],
+    stream: true,
+    temperature: 0.3,
+    max_tokens: maxOut,
+  };
+  const effort = String(env.REASONING_EFFORT ?? 'low').trim();
+  if (effort && reasoning) payload.reasoning_effort = effort;
+
+  return streamChatUpstream(
+    cfg,
+    payload,
+    { agent: { step: n, max_steps: maxSteps, tools: AGENT_TOOLS.length }, limits: { max_output: maxOut, reasoning } },
+    request,
+  );
+}
+
+/* ------- Agent 密钥管理（登录后可用）------- */
+
+async function listAgentKeys(request, env) {
+  const user = await currentUser(request, env);
+  if (!user) return fail(request, 'LOGIN_REQUIRED', '请先登录后再管理 Agent 密钥。', 401);
+
+  let rows = [];
+  try {
+    const res = await env.DB.prepare(
+      'SELECT id, name, prefix, created_at, last_used_at, revoked FROM agent_keys WHERE user_id = ? ORDER BY id DESC LIMIT 20',
+    )
+      .bind(user.id)
+      .all();
+    rows = res?.results || [];
+  } catch {
+    rows = [];
+  }
+  return json(request, {
+    ok: true,
+    keys: rows.map((r) => ({
+      id: r.id,
+      name: r.name || '未命名',
+      prefix: r.prefix || '',
+      created_at: r.created_at || null,
+      last_used_at: r.last_used_at || null,
+      revoked: Boolean(r.revoked),
+    })),
+  });
+}
+
+async function createAgentKey(request, env) {
+  const user = await currentUser(request, env);
+  if (!user) return fail(request, 'LOGIN_REQUIRED', '请先登录后再生成 Agent 密钥。', 401);
+
+  let body = {};
+  try {
+    body = (await request.json()) || {};
+  } catch {}
+  const name = String(body?.name || '浏览器插件').trim().slice(0, 32) || '浏览器插件';
+
+  // 一个人最多 10 个有效密钥，够用了，也防刷
+  let count = 0;
+  try {
+    const row = await env.DB.prepare(
+      'SELECT COUNT(*) AS c FROM agent_keys WHERE user_id = ? AND revoked = 0',
+    )
+      .bind(user.id)
+      .first();
+    count = Number(row?.c) || 0;
+  } catch {}
+  if (count >= 10) {
+    return fail(request, 'TOO_MANY_KEYS', '有效密钥已有 10 个，先撤销几个再生成。', 400);
+  }
+
+  const key = AGENT_KEY_PREFIX + randomHex(20);
+  const hash = await sha256Hex(key);
+  const prefix = `${key.slice(0, 11)}…${key.slice(-4)}`;
+  let id = 0;
+  try {
+    const r = await env.DB.prepare(
+      'INSERT INTO agent_keys (user_id, name, key_hash, prefix) VALUES (?, ?, ?, ?)',
+    )
+      .bind(user.id, name, hash, prefix)
+      .run();
+    id = Number(r?.meta?.last_row_id) || 0;
+  } catch (e) {
+    return fail(request, 'KEY_FAILED', '密钥生成失败，请稍后重试。', 500, String(e?.message || e));
+  }
+
+  // 明文只在这里返回一次，之后库里只有哈希
+  return json(request, { ok: true, id, name, prefix, key, site: new URL(request.url).origin });
+}
+
+async function revokeAgentKey(request, env, id) {
+  const user = await currentUser(request, env);
+  if (!user) return fail(request, 'LOGIN_REQUIRED', '请先登录。', 401);
+  try {
+    await env.DB.prepare('UPDATE agent_keys SET revoked = 1 WHERE id = ? AND user_id = ?')
+      .bind(id, user.id)
+      .run();
+  } catch (e) {
+    return fail(request, 'KEY_FAILED', '撤销失败，请稍后重试。', 500, String(e?.message || e));
+  }
+  return json(request, { ok: true });
+}
+
 /* ---------------------------- 路由实现 ---------------------------- */
+
 
 const MODEL_CACHE_DDL = `CREATE TABLE IF NOT EXISTS ai_models_cache (
   id          INTEGER PRIMARY KEY CHECK (id = 1),

@@ -206,8 +206,13 @@ function toast(message, tone = 'error') {
   }, 4200);
 }
 
+let lastScrollAt = 0;
 function scrollToBottom(force = false) {
-  const sc = $('scroller');
+  const now = performance.now();
+  // 读 offsetHeight / scrollHeight 会强制回流。流式输出时每次重绘都跟着滚一次，
+  // 长回答会把主线程压满（表现就是打字一顿一顿）。自动跟随限到 8 次/秒足够。
+  if (!force && now - lastScrollAt < 120) return;
+  lastScrollAt = now;
   const nearBottom = window.innerHeight + window.scrollY >= document.body.offsetHeight - 220;
   if (force || nearBottom) {
     window.scrollTo({ top: document.body.scrollHeight, behavior: force ? 'smooth' : 'auto' });
@@ -218,11 +223,35 @@ function setStatus(text) {
   $('statusText').textContent = text;
 }
 
+/** 忙碌态看门狗：任何情况下页面都不该永久卡在「生成中」 */
+let streamWatchdog = null;
+
 function setBusy(busy) {
   state.streaming = busy;
   const btn = $('btnSend');
-  btn.innerHTML = busy ? ICON_STOP : ICON_SEND;
-  $('dot').classList.toggle('hidden', !busy);
+  if (btn) btn.innerHTML = busy ? ICON_STOP : ICON_SEND;
+  $('dot')?.classList.toggle('hidden', !busy);
+
+  if (streamWatchdog) {
+    clearTimeout(streamWatchdog);
+    streamWatchdog = null;
+  }
+
+  if (busy) {
+    // 兜底收口：上游彻底没反应、或者页面在后台被挂起，5 分钟强制结束这一轮。
+    // 没有这个兜底，state.streaming 会一直是 true，按回车永远发不出去。
+    streamWatchdog = setTimeout(() => {
+      streamWatchdog = null;
+      if (!state.streaming) return;
+      try {
+        state.controller?.abort();
+      } catch {}
+      state.streaming = false;
+      setBusy(false);
+      setStatus('就绪');
+      toast('这一轮超时了，已强制结束，可以重新发送', 'warn');
+    }, 5 * 60 * 1000);
+  }
 }
 
 /* ============================ 消息渲染 ============================ */
@@ -237,12 +266,14 @@ function clearEmpty() {
 
 function restoreEmpty() {
   const has = state.history.length > 0;
-  // 在辩论 / PK / 创作台里不该冒出空状态
+  // 在辩论 / PK / 创作台 / Agent 里不该冒出空状态
   const inStage =
     mediaState.active ||
+    agentState.active ||
     debateState.active ||
     !$('pkStage').classList.contains('hidden') ||
-    !$('debateStage').classList.contains('hidden');
+    !$('debateStage').classList.contains('hidden') ||
+    !$('agentStage').classList.contains('hidden');
   $('emptyState').classList.toggle('hidden', has || inStage);
 }
 
@@ -309,13 +340,23 @@ function createAssistantMessage(model) {
   };
 
   const tick = () => {
-    if (!queue.length) return;
+    if (!queue.length) {
+      // 缓冲吐完就把表停掉。以前这里直接 return，定时器永远活着空转，
+      // 聊得越久攒的空转越多，主线程被拖住，打字就开始卡。
+      if (timer) {
+        clearInterval(timer);
+        timer = null;
+      }
+      return;
+    }
     // 自适应速率：积压越多吐得越快，保持顺滑又不拖慢
     const step = Math.max(1, Math.ceil(queue.length / 8));
     content += queue.slice(0, step);
     queue = queue.slice(step);
     const now = performance.now();
-    if (now - lastPaint > 24) {
+    // 全量重排一遍 markdown 很贵（正文越长越贵），64ms 一次肉眼已经够顺。
+    // 原来按 24ms 刷，长回答打到几万字时主线程基本被占满，输入框就没反应了。
+    if (now - lastPaint > 64) {
       lastPaint = now;
       paint(!finished || queue.length > 0);
     }
@@ -583,17 +624,18 @@ function renderUsage() {
 function openQuotaPanel() {
   $('quotaPanel').classList.remove('hidden');
   $('quotaBtn').setAttribute('aria-expanded', 'true');
-  $('quotaChev').classList.add('rotate-180');
+  // 模板里这个箭头可能不存在，别让一行 null 把整个面板卡死
+  $('quotaChev')?.classList.add('rotate-180');
   renderQuotaPanel();
   loadUsage(true); // 展开时拉一次最新云端数据
 }
 
 function closeQuotaPanel() {
   const panel = $('quotaPanel');
-  if (panel.classList.contains('hidden')) return;
+  if (!panel || panel.classList.contains('hidden')) return;
   panel.classList.add('hidden');
   $('quotaBtn').setAttribute('aria-expanded', 'false');
-  $('quotaChev').classList.remove('rotate-180');
+  $('quotaChev')?.classList.remove('rotate-180');
 }
 
 function renderQuotaPanel(v = usageView()) {
@@ -791,15 +833,50 @@ async function runChat(bubble, payload, signal) {
   let buffer = '';
   let thinking = false;
 
+  // 上游可能「连着但不再发数据」（模型卡死、Worker 被掐、网关假活）。
+  // 不设超时的话这个 await 永远不返回，外面的 finally 就复位不了忙碌态：
+  // 之后按回车一直被 state.streaming 拦掉 —— 表现就是「打了字发不出去」。
+  const IDLE_MS = 90000;
+  let idleTimer = null;
+  const readChunk = () =>
+    new Promise((resolve, reject) => {
+      idleTimer = setTimeout(() => {
+        const err = new Error(`上游 ${IDLE_MS / 1000} 秒没有返回数据`);
+        err.name = 'IdleTimeout';
+        reject(err);
+      }, IDLE_MS);
+      reader.read().then(
+        (v) => {
+          clearTimeout(idleTimer);
+          resolve(v);
+        },
+        (e) => {
+          clearTimeout(idleTimer);
+          reject(e);
+        },
+      );
+    });
+
   try {
     while (true) {
       let chunk;
       try {
-        chunk = await reader.read();
+        chunk = await readChunk();
       } catch (e) {
         if (e?.name === 'AbortError') {
           out.aborted = true;
           break;
+        }
+        if (e?.name === 'IdleTimeout') {
+          try {
+            reader.cancel();
+          } catch {}
+          out.error = {
+            code: 'IDLE_TIMEOUT',
+            message: `上游超过 ${IDLE_MS / 1000} 秒没返回数据，已自动断开。可以重试，或换个模型。`,
+          };
+          bubble.fail(out.error);
+          return out;
         }
         throw e;
       }
@@ -855,6 +932,7 @@ async function runChat(bubble, payload, signal) {
     bubble.fail(out.error);
     return out;
   } finally {
+    if (idleTimer) clearTimeout(idleTimer);
     try {
       reader.releaseLock();
     } catch {}
@@ -908,7 +986,12 @@ function renderNotes(bubble, out) {
 /* ============================ 发送流程 ============================ */
 
 async function send(rawText) {
-  if (state.streaming) return;
+  // 自愈：上一轮没收口（上游卡死、页面被挂起回来）时不能让人永远发不出去
+  if (state.streaming) {
+    if (state.controller) return;
+    state.streaming = false;
+    setBusy(false);
+  }
   const text = (rawText ?? $('input').value).trim();
   if (!text) return;
 
@@ -1111,8 +1194,14 @@ function openAccount() {
   $('accountModal').classList.remove('hidden');
   $('accountModal').classList.add('flex');
   renderAuthUI();
-  if (state.user) loadCloudList();
-  else setTimeout(() => $('authSiteId')?.focus(), 60);
+  if (state.user) {
+    loadCloudList();
+    loadAgentKeys();
+  } else
+    setTimeout(() => {
+      // 弹窗可能已经被关掉了，别把焦点抢到隐藏元素上（那会让聊天框打不了字）
+      if (!$('accountModal').classList.contains('hidden')) $('authSiteId')?.focus();
+    }, 60);
 }
 
 function closeAccount() {
@@ -1220,8 +1309,13 @@ async function afterAuthChange() {
   renderModelSelect();
   renderAuthUI();
   // 登录/退出后云备份列表要跟着刷新（openAccount 里那次可能还是游客状态）
-  if (state.user) loadCloudList();
-  else if ($('cloudList')) $('cloudList').innerHTML = '';
+  if (state.user) {
+    loadCloudList();
+    loadAgentKeys();
+  } else {
+    if ($('cloudList')) $('cloudList').innerHTML = '';
+    if ($('agentKeyList')) $('agentKeyList').innerHTML = '';
+  }
 }
 
 async function submitAuth(e) {
@@ -1464,6 +1558,56 @@ function pickImportFile() {
 
 /* ---------- 聊天记录：云端备份（D1） ---------- */
 
+/* ------- Agent 密钥列表（账号弹窗里）------- */
+
+async function loadAgentKeys() {
+  const box = $('agentKeyList');
+  if (!box) return;
+  if (!state.user) {
+    box.innerHTML = '';
+    return;
+  }
+  try {
+    const res = await fetch('/api/agent/keys');
+    const data = await res.json().catch(() => null);
+    if (!res.ok || !data?.ok) return;
+    renderAgentKeys(data.keys || []);
+  } catch {}
+}
+
+function renderAgentKeys(keys) {
+  const box = $('agentKeyList');
+  if (!box) return;
+  if (!keys.length) {
+    box.innerHTML = '<div class="text-[11px] text-ink-mute">还没有密钥，点上面生成一枚</div>';
+    return;
+  }
+  box.innerHTML = keys
+    .map(
+      (k) => `<div class="flex items-center gap-2 rounded-lg bg-surface px-2.5 py-1.5 text-[11px] ring-1 ring-line">
+        <span class="min-w-0 flex-1 truncate">
+          <span class="font-medium text-ink">${escapeHtml(k.name || '未命名')}</span>
+          <span class="ml-1 font-mono text-[10.5px] text-ink-mute">${escapeHtml(k.prefix || '')}</span>
+          ${k.revoked ? '<span class="ml-1 rounded bg-rose-50 px-1 text-[10px] text-rose-600">已撤销</span>' : ''}
+        </span>
+        ${k.revoked ? '' : `<button type="button" data-revoke-key="${k.id}" class="shrink-0 text-[10.5px] text-rose-600 hover:underline">撤销</button>`}
+      </div>`,
+    )
+    .join('');
+  box.querySelectorAll('[data-revoke-key]').forEach((btn) => {
+    btn.addEventListener('click', async () => {
+      if (!window.confirm('撤销后这枚密钥立刻失效，油猴脚本要换新的。确定？')) return;
+      try {
+        await fetch(`/api/agent/keys/${btn.dataset.revokeKey}`, { method: 'DELETE' });
+        toast('已撤销', 'ok');
+      } catch {
+        toast('撤销失败，稍后再试', 'error');
+      }
+      loadAgentKeys();
+    });
+  });
+}
+
 async function loadCloudList() {
   const box = $('cloudList');
   if (!box) return;
@@ -1576,6 +1720,523 @@ async function deleteCloud(id) {
   } catch (err) {
     toast('网络异常：' + (err?.message || err), 'error');
   }
+}
+
+/* ============================ Agent · 浏览器操作 ============================ */
+
+const LS_AGENT_RUN = 'cfchat.agent.run'; // 跳转前存现场，新页面 3 分钟内接上
+
+const agentState = {
+  active: false,
+  running: false,
+  steps: [],
+  controller: null,
+  goal: '',
+  maxSteps: 6,
+  safe: true,
+};
+
+/** 优先用油猴注入的桥接；没有就用页面内引擎（只作用于本站） */
+function agentBridge() {
+  const b = window.__CF_AGENT_BRIDGE__;
+  if (b && typeof b.call === 'function') {
+    return { call: b.call.bind(b), info: b.info ? b.info.bind(b) : null, kind: 'userscript' };
+  }
+  if (window.CFAgentCore && typeof window.CFAgentCore.call === 'function') {
+    const c = window.CFAgentCore;
+    return { call: c.call.bind(c), info: c.info ? c.info.bind(c) : null, kind: 'page' };
+  }
+  return null;
+}
+
+function refreshAgentBridge() {
+  const el = $('agentBridgeState');
+  if (!el) return;
+  const b = agentBridge();
+  if (!b) {
+    el.textContent = '引擎未加载';
+    el.className = 'rounded bg-rose-50 px-1 py-0.5 font-mono text-[10px] font-semibold text-rose-700 ring-1 ring-rose-200';
+    return;
+  }
+  if (b.kind === 'userscript') {
+    el.textContent = '油猴已接管';
+    el.className = 'rounded bg-emerald-50 px-1 py-0.5 font-mono text-[10px] font-semibold text-emerald-700 ring-1 ring-emerald-200';
+  } else {
+    el.textContent = '仅本站页面';
+    el.className = 'rounded bg-white px-1 py-0.5 font-mono text-[10px] font-semibold text-ink ring-1 ring-line';
+  }
+}
+
+function renderAgentPresets() {
+  const list = [
+    '把这一页的标题和第一段总结成三句话',
+    '找到页面上的搜索框，搜「Cloudflare Workers」，把前三条结果标题抄下来',
+    '把这一页所有按钮的文字列出来，标出哪个是主要操作',
+    '滚动到底部，看有没有定价信息，有就抄下价格',
+  ];
+  $('agentPresets').innerHTML = list
+    .map(
+      (t, i) =>
+        `<button type="button" data-agent-preset="${i}" class="rounded-full bg-surface-soft px-2.5 py-1 text-[11px] text-ink-soft transition hover:bg-surface-mute hover:text-ink">${escapeHtml(t)}</button>`,
+    )
+    .join('');
+  $('agentPresets').querySelectorAll('[data-agent-preset]').forEach((btn) => {
+    btn.addEventListener('click', () => {
+      $('agentGoal').value = list[Number(btn.dataset.agentPreset)];
+      updateAgentTip();
+    });
+  });
+}
+
+function renderAgentModelSelect() {
+  const sel = $('agentModel');
+  if (!sel) return;
+  const prefer = agentState.model || state.model || '';
+  const groups = new Map();
+  state.models.forEach((m) => {
+    const g = m.group || '模型';
+    if (!groups.has(g)) groups.set(g, []);
+    groups.get(g).push(m);
+  });
+  sel.innerHTML = [...groups.entries()]
+    .map(
+      ([g, arr]) =>
+        `<optgroup label="${escapeHtml(g)}">${arr
+          .map((m) => `<option value="${escapeHtml(m.id)}">${escapeHtml(m.label || shortModel(m.id))}</option>`)
+          .join('')}</optgroup>`,
+    )
+    .join('');
+  sel.value = prefer;
+  if (!sel.value && sel.options.length) sel.value = sel.options[0].value;
+}
+
+function updateAgentTip() {
+  const chars = ($('agentGoal')?.value || '').length;
+  const n = Number($('agentMaxSteps')?.value) || 6;
+  $('agentTip').textContent = `目标 ${chars}/600 字 · 最多 ${n} 步 · 每步只带最近 5 步轨迹，1 步约 400-900 Neurons`;
+}
+
+async function openAgentStage() {
+  if (state.streaming) stopStreaming();
+  if (mediaState.active) exitMediaStage();
+  if (debateState.active) exitDebate();
+  if (!$('pkStage').classList.contains('hidden')) exitPK();
+
+  agentState.active = true;
+  $('emptyState').classList.add('hidden');
+  $('chatList').classList.add('hidden');
+  $('composerBar').classList.add('hidden');
+  $('agentStage').classList.remove('hidden');
+
+  const scroller = $('scroller');
+  scroller.classList.remove('max-w-3xl');
+  scroller.classList.add('max-w-4xl');
+
+  renderAgentPresets();
+  renderAgentModelSelect();
+  refreshAgentBridge();
+  updateAgentTip();
+  $('agentGoal').focus();
+}
+
+function exitAgent() {
+  if (agentState.running) stopAgent();
+  agentState.active = false;
+  agentState.steps = [];
+  $('agentStage').classList.add('hidden');
+  $('chatList').classList.remove('hidden');
+  $('composerBar').classList.remove('hidden');
+  const scroller = $('scroller');
+  scroller.classList.remove('max-w-4xl');
+  scroller.classList.add('max-w-3xl');
+  restoreEmpty();
+}
+
+function setAgentBusy(busy) {
+  agentState.running = Boolean(busy);
+  const run = $('btnAgentRun');
+  const stop = $('btnAgentStop');
+  if (run) run.disabled = Boolean(busy);
+  if (stop) stop.classList.toggle('hidden', !busy);
+  ['agentGoal', 'agentModel', 'agentMaxSteps', 'btnAgentClear'].forEach((id) => {
+    const el = $(id);
+    if (el) {
+      el.disabled = Boolean(busy);
+      el.style.opacity = busy ? '0.55' : '';
+    }
+  });
+}
+
+function stopAgent() {
+  if (agentState.controller) agentState.controller.abort();
+}
+
+/* ------- 解析模型输出：容错 ```json、前后废话、结尾多逗号 ------- */
+function parseAgentDecision(text) {
+  let s = String(text || '').trim();
+  s = s.replace(/^```(?:json)?/i, '').replace(/```$/, '').trim();
+  const a = s.indexOf('{');
+  const b = s.lastIndexOf('}');
+  if (a < 0 || b <= a) return null;
+  const body = s.slice(a, b + 1);
+  for (const t of [body, body.replace(/,\s*([}\]])/g, '$1')]) {
+    try {
+      const o = JSON.parse(t);
+      if (o && typeof o === 'object') return o;
+    } catch {}
+  }
+  return null;
+}
+
+/** 一次单步推理：流式把 thought 打进卡片 */
+async function agentStepRequest(payload, onDelta) {
+  const res = await fetch('/api/agent', {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify(payload),
+    signal: agentState.controller ? agentState.controller.signal : undefined,
+  });
+  const ctype = res.headers.get('content-type') || '';
+  if (!res.ok || ctype.includes('application/json')) {
+    const data = await res.json().catch(() => null);
+    throw new Error(data?.error?.message || `请求失败（HTTP ${res.status}）`);
+  }
+  const reader = res.body.getReader();
+  const dec = new TextDecoder();
+  let buf = '';
+  let out = '';
+  for (;;) {
+    const { done, value } = await reader.read();
+    if (done) break;
+    buf += dec.decode(value, { stream: true });
+    let nl;
+    while ((nl = buf.indexOf('\n')) !== -1) {
+      const line = buf.slice(0, nl).trim();
+      buf = buf.slice(nl + 1);
+      if (!line.startsWith('data:')) continue;
+      const raw = line.slice(5).trim();
+      if (!raw || raw === '[DONE]') continue;
+      let o;
+      try {
+        o = JSON.parse(raw);
+      } catch {
+        continue;
+      }
+      if (o.error) throw new Error(o.error.message || '模型报错');
+      if (o.delta) {
+        out += o.delta;
+        if (onDelta) onDelta(out);
+      }
+    }
+  }
+  return out;
+}
+
+/* ------- 步骤卡片 ------- */
+
+function agentCard(n) {
+  const el = document.createElement('div');
+  el.className = 'rounded-xl bg-surface p-3 ring-1 ring-line';
+  el.innerHTML = `
+    <div class="flex items-center gap-2">
+      <span class="grid h-5 w-5 shrink-0 place-items-center rounded-md bg-surface-mute text-[10.5px] font-semibold text-ink-soft">${n}</span>
+      <span class="a-tool min-w-0 flex-1 truncate text-[12.5px] font-semibold text-ink">思考中…</span>
+      <span class="a-tag shrink-0 rounded bg-surface-soft px-1.5 py-0.5 text-[10px] text-ink-mute">第 ${n} 步</span>
+    </div>
+    <div class="a-args mt-1 hidden truncate font-mono text-[11px] text-ink-mute"></div>
+    <div class="a-thought mt-1 text-[11.5px] leading-relaxed text-ink-mute"></div>
+    <div class="a-result mt-1.5 hidden text-[11.5px] leading-relaxed text-ink-soft"></div>`;
+  $('agentLog').appendChild(el);
+  return {
+    el,
+    tool: el.querySelector('.a-tool'),
+    args: el.querySelector('.a-args'),
+    thought: el.querySelector('.a-thought'),
+    result: el.querySelector('.a-result'),
+    setTool(name, argsObj, thought) {
+      this.tool.textContent = name;
+      if (argsObj && Object.keys(argsObj).length) {
+        this.args.textContent = JSON.stringify(argsObj).slice(0, 220);
+        this.args.classList.remove('hidden');
+      }
+      this.thought.textContent = String(thought || '');
+    },
+    setResult(res) {
+      const ok = res && res.ok !== false;
+      this.result.classList.remove('hidden');
+      this.result.textContent = ok ? agentSummary(res) : `✗ ${res?.error || '执行失败'}`;
+      if (!ok) {
+        this.el.className = 'rounded-xl bg-rose-50/60 p-3 ring-1 ring-rose-200';
+        this.tool.classList.add('text-rose-700');
+      }
+      this.el.scrollIntoView({ block: 'nearest', behavior: 'smooth' });
+    },
+    setNote(text, tone) {
+      this.thought.textContent = text;
+      if (tone === 'ok') this.el.className = 'rounded-xl bg-emerald-50/50 p-3 ring-1 ring-emerald-200';
+      if (tone === 'err') this.el.className = 'rounded-xl bg-rose-50/60 p-3 ring-1 ring-rose-200';
+    },
+  };
+}
+
+function agentSummary(r) {
+  if (!r) return '完成';
+  if (r.text != null) return `读了 ${r.chars || 0} 字 · ${String(r.text).slice(0, 90)}…`;
+  if (r.items) return `找到 ${r.count || 0} 个 · ` + (r.items.slice(0, 3).map((x) => `${x.i}:${x.text.slice(0, 12)}`).join(' / ') || '无');
+  if (r.clicked) return `点了「${String(r.clicked.text || '').slice(0, 24)}」`;
+  if (r.filled != null) return `填了 ${r.filled} 字${r.submitted ? '，并回车' : ''}`;
+  if (r.waited != null) return `等了 ${r.waited}ms`;
+  if (r.found) return '元素已出现';
+  if (r.y != null) return `滚到 ${r.y}`;
+  if (r.key) return `按了 ${r.key}`;
+  return JSON.stringify(r).slice(0, 120);
+}
+
+function agentAnswer(text) {
+  const el = document.createElement('div');
+  el.className = 'rounded-2xl bg-ink px-4 py-3.5 text-white';
+  el.innerHTML = `<div class="mb-1 text-[10.5px] font-semibold uppercase tracking-wide text-white/60">结论</div>
+    <div class="whitespace-pre-wrap break-words text-[13.5px] leading-relaxed"></div>`;
+  el.lastElementChild.textContent = text;
+  $('agentLog').appendChild(el);
+  el.scrollIntoView({ block: 'nearest', behavior: 'smooth' });
+}
+
+/* ------- 主循环 ------- */
+
+const RISKY = /删除|移除|注销|退出登录|支付|付款|下单|购买|提交订单|充值|解绑|退订|取消订阅|清空|重置|确认支付/;
+
+async function runAgent(resumeSteps = 0) {
+  if (agentState.running) return;
+
+  const goal = String($('agentGoal').value || '').trim();
+  if (!goal) {
+    toast('先写清楚要它做什么');
+    $('agentGoal').focus();
+    return;
+  }
+  if (!state.configured) {
+    toast('还没有可用的 Cloudflare 凭据，先去账号里填', 'error');
+    openAccount();
+    return;
+  }
+  const bridge = agentBridge();
+  if (!bridge) {
+    toast('Agent 引擎没加载，刷新页面再试', 'error');
+    return;
+  }
+
+  // 续跑：沿用上次已完成的轨迹，从下一步接着来
+  if (!resumeSteps) agentState.steps = [];
+  const startAt = agentState.steps.length;
+  agentState.goal = goal;
+  agentState.maxSteps = Math.max(Number($('agentMaxSteps').value) || 6, startAt + 1);
+  agentState.safe = $('agentSafe') ? $('agentSafe').checked : true;
+  agentState.controller = new AbortController();
+  const model = $('agentModel').value || state.model;
+
+  $('agentLog').innerHTML = '';
+  $('agentFooter').innerHTML = '';
+  if (startAt) {
+    const note = document.createElement('div');
+    note.className = 'rounded-xl bg-surface-soft px-3 py-2 text-[11.5px] leading-relaxed text-ink-soft';
+    note.textContent = `接上上次任务：已完成 ${startAt} 步，从第 ${startAt + 1} 步继续。`;
+    $('agentLog').appendChild(note);
+  }
+  setAgentBusy(true);
+  setStatus('Agent 执行中…');
+
+  let finished = false;
+  try {
+    for (let n = startAt + 1; n <= agentState.maxSteps; n++) {
+      if (agentState.controller.signal.aborted) break;
+
+      let page = { url: location.href, title: document.title };
+      try {
+        const info = await bridge.info?.();
+        if (info?.url) page = { url: info.url, title: info.title || '' };
+      } catch {}
+
+      const card = agentCard(n);
+      let raw = '';
+      try {
+        raw = await agentStepRequest(
+          { goal, model, page, steps: agentState.steps, max_steps: agentState.maxSteps },
+          (sofar) => {
+            card.thought.textContent = sofar.slice(-180);
+          },
+        );
+      } catch (e) {
+        if (agentState.controller.signal.aborted) {
+          card.setNote('已手动停止', 'err');
+          break;
+        }
+        card.setNote(String(e.message || e), 'err');
+        break;
+      }
+      if (agentState.controller.signal.aborted) break;
+
+      const d = parseAgentDecision(raw);
+      if (!d) {
+        card.setNote('模型没按 JSON 格式输出，重试一次或换个更大的模型', 'err');
+        card.args.textContent = raw.slice(0, 200);
+        card.args.classList.remove('hidden');
+        break;
+      }
+
+      if (d.done) {
+        card.setNote(String(d.thought || '任务完成'), 'ok');
+        card.tool.textContent = '完成';
+        agentAnswer(String(d.answer || d.thought || '（没有给出结论）'));
+        finished = true;
+        break;
+      }
+
+      const tool = String(d.tool || '');
+      const args = d.args && typeof d.args === 'object' ? d.args : {};
+      card.setTool(tool, args, d.thought);
+
+      // 破坏性动作先问人
+      if (tool === 'click' && agentState.safe) {
+        const label = String(args.text || '');
+        if (label && RISKY.test(label) && !RISKY.test(goal)) {
+          if (!window.confirm(`Agent 想点击「${label}」，允许吗？`)) {
+            agentState.steps.push({ tool, args, result: '用户拒绝了这个动作' });
+            card.setNote(`已阻止：${label}（用户点了取消）`, 'err');
+            continue;
+          }
+        }
+      }
+
+      let result;
+      try {
+        result = await bridge.call(tool, args);
+      } catch (e) {
+        result = { ok: false, error: String(e.message || e) };
+      }
+      agentState.steps.push({ tool, args, result: JSON.stringify(result).slice(0, 1200) });
+      card.setResult(result);
+
+      if (result && result.navigating) {
+        try {
+          localStorage.setItem(LS_AGENT_RUN, JSON.stringify({ goal, model, steps: agentState.steps, at: Date.now() }));
+        } catch {}
+        toast('页面要跳转，Agent 会在新页面接着跑', 'info');
+        location.assign(result.url);
+        return;
+      }
+    }
+  } finally {
+    const aborted = Boolean(agentState.controller && agentState.controller.signal.aborted);
+    setAgentBusy(false);
+    agentState.controller = null;
+    setStatus('就绪');
+    renderAgentFooter(finished);
+    if (!finished && !aborted && agentState.steps.length >= agentState.maxSteps) {
+      toast(`到了 ${agentState.maxSteps} 步上限，可以调高上限再来`, 'info');
+    }
+  }
+}
+
+function renderAgentFooter(finished) {
+  const f = $('agentFooter');
+  if (!agentState.steps.length && !finished) {
+    f.innerHTML = '';
+    return;
+  }
+  f.innerHTML = `
+    <button id="btnAgentAgain" type="button" class="rounded-xl bg-ink px-3.5 py-1.5 text-[12.5px] font-medium text-white transition hover:bg-ink/80">再来一次</button>
+    <button id="btnAgentCopyTrace" type="button" class="rounded-xl bg-surface-mute px-3 py-1.5 text-[12.5px] font-medium text-ink transition hover:bg-line">复制轨迹</button>
+    <button id="btnAgentExit" type="button" class="rounded-xl px-3 py-1.5 text-[12.5px] font-medium text-ink-soft transition hover:bg-surface-mute">回到对话</button>`;
+  $('btnAgentAgain').addEventListener('click', () => {
+    $('agentLog').innerHTML = '';
+    $('agentFooter').innerHTML = '';
+    runAgent();
+  });
+  $('btnAgentCopyTrace').addEventListener('click', copyAgentTrace);
+  $('btnAgentExit').addEventListener('click', exitAgent);
+}
+
+function copyAgentTrace() {
+  const lines = [`# 目标：${agentState.goal}`, ''];
+  agentState.steps.forEach((s, i) => {
+    lines.push(`${i + 1}. ${s.tool}(${JSON.stringify(s.args)})`);
+    lines.push(`   → ${String(s.result).slice(0, 400)}`);
+  });
+  const text = lines.join('\n');
+  navigator.clipboard
+    ?.writeText(text)
+    .then(() => toast('轨迹已复制', 'ok'))
+    .catch(() => toast('复制失败，手动选中吧', 'error'));
+}
+
+/* ------- Agent 密钥 / 脚本安装 ------- */
+
+async function genAgentKey() {
+  const btn = $('btnAgentGenKey');
+  btn.disabled = true;
+  try {
+    const res = await fetch('/api/agent/keys', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ name: '油猴脚本' }),
+    });
+    const data = await res.json().catch(() => null);
+    if (res.status === 401) {
+      toast('要先登录账号，才能生成密钥', 'info');
+      openAccount();
+      return;
+    }
+    if (!res.ok || !data?.ok) {
+      toast(data?.error?.message || '生成失败，稍后再试', 'error');
+      return;
+    }
+    $('agentKeyBox').classList.remove('hidden');
+    $('agentKeyText').textContent = data.key;
+    toast('密钥已生成，只显示这一次', 'ok');
+  } catch {
+    toast('网络失败，稍后再试', 'error');
+  } finally {
+    btn.disabled = false;
+  }
+}
+
+async function copyAgentScript() {
+  try {
+    const res = await fetch('./cf-agent.user.js');
+    const text = await res.text();
+    await navigator.clipboard.writeText(text);
+    toast('脚本源码已复制，去油猴里新建脚本粘贴', 'ok');
+  } catch {
+    toast('复制失败，直接用「下载脚本」', 'error');
+  }
+}
+
+/* ------- 跨页续跑：goto 会让页面重载，现场存在 localStorage ------- */
+function resumeAgentRun() {
+  let saved = null;
+  try {
+    saved = JSON.parse(localStorage.getItem(LS_AGENT_RUN) || 'null');
+  } catch {}
+  try {
+    localStorage.removeItem(LS_AGENT_RUN);
+  } catch {}
+  if (!saved || !saved.goal) return;
+  if (Date.now() - Number(saved.at || 0) > 180000) return;
+  const steps = Array.isArray(saved.steps) ? saved.steps.slice(-15) : [];
+  if (!steps.length || steps.length >= 10) return;
+
+  agentState.steps = steps;
+  openAgentStage();
+  $('agentGoal').value = saved.goal;
+  $('agentMaxSteps').value = '10';
+  if (saved.model) {
+    agentState.model = saved.model;
+    renderAgentModelSelect();
+  }
+  updateAgentTip();
+  toast('接着上次的 Agent 任务继续', 'info');
+  setTimeout(() => runAgent(steps.length), 300);
 }
 
 /* ============================ 设置抽屉 ============================ */
@@ -2187,12 +2848,18 @@ function createDebateCard(side, round, model, isJudge = false) {
   };
 
   const tick = () => {
-    if (!queue.length) return;
+    if (!queue.length) {
+      if (timer) {
+        clearInterval(timer);
+        timer = null;
+      }
+      return;
+    }
     const step = Math.max(1, Math.ceil(queue.length / 8));
     content += queue.slice(0, step);
     queue = queue.slice(step);
     const now = performance.now();
-    if (now - lastPaint > 24) {
+    if (now - lastPaint > 64) {
       lastPaint = now;
       paint(!finished || queue.length > 0);
     }
@@ -3211,13 +3878,13 @@ function renderMediaCard(item) {
   const media =
     item.kind === 'video'
       ? `<video src="${item.src}" class="block w-full bg-black" controls loop muted playsinline preload="metadata"></video>`
-      : `<img src="${item.src}" alt="" loading="lazy" class="block w-full">`;
+      : `<img src="${item.src}" alt="" loading="lazy" decoding="async" class="block w-full">`;
 
   const strip = item.frames?.length
     ? `<div class="flex gap-1 overflow-x-auto border-t border-line p-1.5">${item.frames
         .map(
           (f, i) =>
-            `<img src="${f}" alt="" class="h-11 w-11 shrink-0 cursor-pointer rounded object-cover ring-1 ring-line" data-frame="${i}" title="第 ${i + 1} 帧">`,
+            `<img src="${f}" alt="" loading="lazy" decoding="async" class="h-11 w-11 shrink-0 cursor-pointer rounded object-cover ring-1 ring-line" data-frame="${i}" title="第 ${i + 1} 帧">`,
         )
         .join('')}</div>`
     : '';
@@ -3308,12 +3975,21 @@ function renderMediaFooter() {
 function addMediaItem(item) {
   item.id = `m${++mediaState.seq}`;
   mediaState.items.unshift(item);
-  // 结果里是整张图的 data URL，留太多会把内存吃满；只保留最近 24 个
-  if (mediaState.items.length > 24) {
-    const dropped = mediaState.items.pop();
-    if (dropped?.src?.startsWith('blob:')) URL.revokeObjectURL(dropped.src);
+
+  const grid = $('mediaGrid');
+  if (grid) {
+    // 增量插入，别整组重建：每张图都是 1~2MB 的 data URL，
+    // 全量 innerHTML 拼接会把主线程按在地上，表现就是页面卡到打不了字。
+    grid.prepend(renderMediaCard(item));
+    // 结果里是整张图的 data URL，留太多会把内存吃满；只保留最近 12 个
+    while (mediaState.items.length > 12) {
+      const dropped = mediaState.items.pop();
+      if (dropped?.src?.startsWith('blob:')) URL.revokeObjectURL(dropped.src);
+      grid.lastElementChild?.remove();
+    }
+  } else {
+    renderMediaGrid();
   }
-  renderMediaGrid();
   renderMediaFooter();
 }
 
@@ -3664,34 +4340,71 @@ async function stitchFramesToVideo(srcs, aspect, onProgress) {
   return blob;
 }
 
+const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
+
 async function bootstrap() {
-  renderSuggestions();
+  // 交互优先：先把按钮和输入框绑上，再去拉数据。
+  // 以前是「所有网络请求 await 完才绑事件」——接口一慢或挂住，整页就哑了：
+  // 输入框打不进字、回车发不出去、按钮全点不动，只能刷新/重启浏览器。
+  // 命脉优先：聊天框的回车 / 发送 / 清空必须先活过来
+  try {
+    bindCoreControls();
+  } catch (e) {
+    console.error('[core] 绑定聊天框失败', e);
+  }
+  // 其余交互：某个元素缺失只会让那一块失效，不会连累整页
+  try {
+    bindEvents();
+  } catch (e) {
+    console.error('[bind] 部分交互未绑定', e);
+  }
+  try {
+    renderSuggestions();
+  } catch {}
 
-  // 先确认登录态：历史记录按账号分库，晚一步就会读错
-  await loadAuthMe();
-  loadHistory();
-
-  // 上下文轮数偏好
+  // 本地偏好不依赖网络，立刻生效
   const savedCtx = localStorage.getItem(LS.context);
   const ctxNum = Number(savedCtx);
   state.contextRounds = savedCtx === null || !CTX_OPTIONS.some((o) => o.v === ctxNum) ? 4 : ctxNum;
   updateContextUI();
 
-  // 模型列表
-  try {
-    await loadModels();
-  } catch {
-    state.models = [];
-    state.model = '@cf/meta/llama-3.1-8b-instruct';
-    $('modelSelect').innerHTML = `<option>${state.model}</option>`;
-  }
+  // 登录态最多等 2.5 秒；超时先按游客渲染，等它回来了再重排一次
+  let meDone = false;
+  const me = loadAuthMe()
+    .then(() => (meDone = true))
+    .catch(() => (meDone = true));
+  await Promise.race([me, sleep(2500)]);
+  loadHistory();
 
-  // 配置状态
-  await loadConfig();
+  if (!meDone) me.then(() => afterAuthChange()).catch(() => {});
+
+  // 模型 / 配置并行拉，各自失败互不影响
+  await Promise.allSettled([
+    loadModels().catch(() => {
+      state.models = [];
+      state.model = '@cf/meta/llama-3.1-8b-instruct';
+      $('modelSelect').innerHTML = `<option>${state.model}</option>`;
+    }),
+    loadConfig(),
+  ]);
+
   renderHistory();
   loadUsage(); // 不阻塞首屏
 
-  // 事件
+  // Agent 跨页续跑（上次 goto 跳转中断的任务）
+  try {
+    resumeAgentRun();
+  } catch {}
+
+  setTimeout(() => {
+    try {
+      focusComposer();
+    } catch {}
+  }, 30);
+}
+
+/** 交互绑定集中在这里：必须在任何网络请求之前执行，否则接口一慢整页就废了 */
+function bindEvents() {
   $('btnSettings').addEventListener('click', openSettings);
   $('bannerBtn').addEventListener('click', openSettings);
   $('btnCloseDrawer').addEventListener('click', closeSettings);
@@ -3739,6 +4452,40 @@ async function bootstrap() {
   $('authForm').addEventListener('submit', submitAuth);
   $('btnAcctSaveCred').addEventListener('click', saveAcctCred);
   $('btnAcctBackup').addEventListener('click', backupCurrent);
+
+  // Agent 密钥（账号弹窗）
+  $('btnAcctGenKey').addEventListener('click', async () => {
+    const btn = $('btnAcctGenKey');
+    btn.disabled = true;
+    btn.textContent = '生成中…';
+    try {
+      const res = await fetch('/api/agent/keys', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ name: '油猴脚本' }),
+      });
+      const data = await res.json().catch(() => null);
+      if (!res.ok || !data?.ok) {
+        toast(data?.error?.message || '生成失败，稍后再试', 'error');
+      } else {
+        $('acctKeyBox').classList.remove('hidden');
+        $('acctKeyText').textContent = data.key;
+        toast('密钥已生成，只显示这一次', 'ok');
+        loadAgentKeys();
+      }
+    } catch {
+      toast('网络失败，稍后再试', 'error');
+    } finally {
+      btn.disabled = false;
+      btn.textContent = '生成新密钥';
+    }
+  });
+  $('btnAcctCopyKey').addEventListener('click', () => {
+    navigator.clipboard
+      ?.writeText($('acctKeyText').textContent)
+      .then(() => toast('密钥已复制', 'ok'))
+      .catch(() => toast('复制失败，手动选中', 'error'));
+  });
   $('btnChangePw').addEventListener('click', changePw);
   $('btnLogout').addEventListener('click', doLogout);
   $('cloudList').addEventListener('click', (e) => {
@@ -3759,6 +4506,36 @@ async function bootstrap() {
   // 创作台（图片 / 视频）
   $('btnMedia').addEventListener('click', openMediaStage);
   $('btnMediaHint').addEventListener('click', openMediaStage);
+
+  // ── Agent ──
+  $('btnAgent').addEventListener('click', openAgentStage);
+  $('btnAgentHint').addEventListener('click', openAgentStage);
+  $('btnAgentRun').addEventListener('click', runAgent);
+  $('btnAgentStop').addEventListener('click', stopAgent);
+  $('btnAgentClear').addEventListener('click', () => {
+    $('agentLog').innerHTML = '';
+    $('agentFooter').innerHTML = '';
+    agentState.steps = [];
+    updateAgentTip();
+  });
+  $('agentMaxSteps').addEventListener('change', updateAgentTip);
+  $('agentGoal').addEventListener('input', updateAgentTip);
+  $('btnAgentInstall').addEventListener('click', () => {
+    $('agentInstall').classList.toggle('hidden');
+    refreshAgentBridge();
+  });
+  $('btnAgentGenKey').addEventListener('click', genAgentKey);
+  $('btnAgentCopyScript').addEventListener('click', copyAgentScript);
+  $('btnAgentCopyKey').addEventListener('click', () => {
+    const t = $('agentKeyText').textContent;
+    navigator.clipboard
+      ?.writeText(t)
+      .then(() => toast('密钥已复制', 'ok'))
+      .catch(() => toast('复制失败，手动选中', 'error'));
+  });
+  // 油猴脚本可能比页面脚本晚注入，补一次状态
+  window.addEventListener('cfagent:bridge-ready', refreshAgentBridge);
+  setTimeout(refreshAgentBridge, 1200);
   $('btnMediaGen').addEventListener('click', () => (mediaState.busy ? stopMedia() : startMedia()));
   $('btnMediaExpand').addEventListener('click', expandMediaPrompt);
   $('mediaKindTabs').addEventListener('click', (e) => {
@@ -3841,8 +4618,53 @@ async function bootstrap() {
     inp.type = inp.type === 'password' ? 'text' : 'password';
   });
 
-  $('btnClear').addEventListener('click', () => {
+  // 抽屉 / 上下文菜单 Esc 关闭
+  document.addEventListener('keydown', (e) => {
+    if (e.key === 'Escape') {
+      if (agentState.active && !agentState.running) {
+        exitAgent();
+        return;
+      }
+      closeSettings();
+      $('ctxMenu').classList.add('hidden');
+    }
+  });
+
+  focusComposer();
+}
+
+/**
+ * 聊天框本身的操作：发送、回车、清空、输入自适应。
+ * 单独拎出来最先绑定、单独兜底 —— 别的绑定里任何一个元素缺失抛错，
+ * 都不能连累到「打字 / 发送」这条命脉。
+ */
+function bindCoreControls() {
+  const input = $('input');
+
+  if (input) {
+    input.addEventListener('keydown', (e) => {
+      // 中文输入法组词时的回车（确认候选词）不能当成发送
+      if (e.key === 'Enter' && !e.shiftKey && !e.isComposing) {
+        e.preventDefault();
+        if (state.streaming) return;
+        send();
+      }
+    });
+    input.addEventListener('input', () => {
+      input.style.height = 'auto';
+      input.style.height = Math.min(input.scrollHeight, window.innerHeight * 0.4) + 'px';
+    });
+  }
+
+  $('composer')?.addEventListener('submit', (e) => {
+    e.preventDefault();
+    if (state.streaming) return stopStreaming();
+    send();
+  });
+
+  $('btnClear')?.addEventListener('click', () => {
     if (mediaState.active) exitMediaStage();
+    if (agentState.active) exitAgent();
     if (debateState.active) exitDebate();
     if (!$('pkStage').classList.contains('hidden')) exitPK();
     if (state.streaming) stopStreaming();
@@ -3854,34 +4676,21 @@ async function bootstrap() {
     setStatus('就绪');
     toast('已开启新对话', 'ok');
   });
+}
 
-  $('composer').addEventListener('submit', (e) => {
-    e.preventDefault();
-    if (state.streaming) return stopStreaming();
-    send();
-  });
-
+/**
+ * 把焦点还给聊天输入框。
+ * 只在该框可见、且用户当前没停在别的输入控件里时才动手 ——
+ * 以前无条件 focus()，弹窗里的隐藏元素也能把焦点抢走，表现就是「打不了字」。
+ */
+function focusComposer() {
   const input = $('input');
-  input.addEventListener('keydown', (e) => {
-    if (e.key === 'Enter' && !e.shiftKey && !e.isComposing) {
-      e.preventDefault();
-      if (state.streaming) return;
-      send();
-    }
-  });
-  input.addEventListener('input', () => {
-    input.style.height = 'auto';
-    input.style.height = Math.min(input.scrollHeight, window.innerHeight * 0.4) + 'px';
-  });
-
-  // 抽屉 / 上下文菜单 Esc 关闭
-  document.addEventListener('keydown', (e) => {
-    if (e.key === 'Escape') {
-      closeSettings();
-      $('ctxMenu').classList.add('hidden');
-    }
-  });
-
+  if (!input || input.disabled || input.readOnly) return;
+  if ($('composerBar')?.classList.contains('hidden')) return;
+  const act = document.activeElement;
+  if (act && act !== document.body && act !== input) {
+    if (act.tagName === 'INPUT' || act.tagName === 'TEXTAREA' || act.isContentEditable) return;
+  }
   input.focus();
 }
 

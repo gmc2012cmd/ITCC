@@ -25,6 +25,31 @@ function makeDB() {
         return null;
       };
       self.run = async () => {
+        if (/INSERT INTO agent_keys/i.test(sql)) {
+          const [user_id, name, key_hash, prefix] = self.args;
+          const row = {
+            id: ++db.seqKey,
+            user_id: Number(user_id),
+            name,
+            key_hash,
+            prefix,
+            created_at: '2026-12-06 07:00:00',
+            last_used_at: null,
+            revoked: 0,
+          };
+          db.keys.push(row);
+          return { success: true, meta: { last_row_id: row.id } };
+        }
+        if (/UPDATE agent_keys SET last_used_at/i.test(sql)) {
+          const k = db.keys.find((x) => x.id === Number(self.args[0]));
+          if (k) k.last_used_at = '2026-12-06 07:30:00';
+          return { success: true };
+        }
+        if (/UPDATE agent_keys SET revoked/i.test(sql)) {
+          const k = db.keys.find((x) => x.id === Number(self.args[0]) && x.user_id === Number(self.args[1]));
+          if (k) k.revoked = 1;
+          return { success: true };
+        }
         if (/INSERT INTO sys_config/i.test(sql)) {
           store.row = {
             account_id: self.args[0],
@@ -48,7 +73,7 @@ const env = {
 
 /* ---------------- 假的 D1（带 users / sessions / chat_log） ---------------- */
 function makeAuthDB() {
-  const db = { users: [], sessions: [], logs: [], sys: null, seqUser: 0, seqLog: 0 };
+  const db = { users: [], sessions: [], logs: [], keys: [], sys: null, seqUser: 0, seqLog: 0, seqKey: 0 };
   const norm = (sql) => String(sql).replace(/\s+/g, ' ').trim();
 
   return {
@@ -84,11 +109,27 @@ function makeAuthDB() {
         if (/FROM chat_log WHERE id = \?/i.test(sql)) {
           return db.logs.find((x) => x.id === Number(self.args[0]) && x.user_id === Number(self.args[1])) || null;
         }
+        if (/FROM agent_keys k JOIN users u/i.test(sql)) {
+          const k = db.keys.find((x) => x.key_hash === self.args[0] && !x.revoked);
+          if (!k) return null;
+          const u = db.users.find((x) => x.id === k.user_id);
+          return u ? { ...u, key_id: k.id } : null;
+        }
+        if (/COUNT\(\*\) AS c FROM agent_keys/i.test(sql)) {
+          return { c: db.keys.filter((x) => x.user_id === Number(self.args[0]) && !x.revoked).length };
+        }
         if (/FROM sys_config/i.test(sql)) return db.sys;
         return null;
       };
 
       self.all = async () => {
+        if (/FROM agent_keys WHERE user_id = \?/i.test(sql)) {
+          const items = db.keys
+            .filter((x) => x.user_id === Number(self.args[0]))
+            .sort((a, b) => b.id - a.id)
+            .slice(0, 20);
+          return { results: items };
+        }
         if (/FROM chat_log WHERE user_id = \?/i.test(sql)) {
           const items = db.logs
             .filter((x) => x.user_id === Number(self.args[0]))
@@ -193,6 +234,31 @@ function makeAuthDB() {
           return { success: true };
         }
 
+        if (/INSERT INTO agent_keys/i.test(sql)) {
+          const [user_id, name, key_hash, prefix] = self.args;
+          const row = {
+            id: ++db.seqKey,
+            user_id: Number(user_id),
+            name,
+            key_hash,
+            prefix,
+            created_at: '2026-12-06 07:00:00',
+            last_used_at: null,
+            revoked: 0,
+          };
+          db.keys.push(row);
+          return { success: true, meta: { last_row_id: row.id } };
+        }
+        if (/UPDATE agent_keys SET last_used_at/i.test(sql)) {
+          const k = db.keys.find((x) => x.id === Number(self.args[0]));
+          if (k) k.last_used_at = '2026-12-06 07:30:00';
+          return { success: true };
+        }
+        if (/UPDATE agent_keys SET revoked/i.test(sql)) {
+          const k = db.keys.find((x) => x.id === Number(self.args[0]) && x.user_id === Number(self.args[1]));
+          if (k) k.revoked = 1;
+          return { success: true };
+        }
         if (/INSERT INTO sys_config/i.test(sql)) {
           db.sys = { account_id: self.args[0], api_token: self.args[1], updated_at: '2026-12-06 06:00:00' };
           return { success: true };
@@ -1306,6 +1372,128 @@ console.log('\n[17] 聊天记录：云端备份 / 恢复 / 权限');
   check('自己可以删除备份', r.status === 200 && (await r.json()).ok === true);
   j = await (await authCall('/api/chatlog', { headers: { Cookie: ownerCookie } })).json();
   check('删除后列表为空', j.items.length === 0);
+}
+
+
+console.log('\n[18] Agent：工具协议 / 单步推理');
+{
+  const { env: authEnv, ownerCookie } = globalThis.__AUTH__;
+  const acall = (path, opts = {}) => worker.fetch(new Request('https://x.dev' + path, opts), authEnv, {});
+  const post = (body, headers = {}) =>
+    acall('/api/agent', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', ...headers },
+      body: JSON.stringify(body),
+    });
+
+  let j = await (await acall('/api/agent/tools')).json();
+  check('工具清单可匿名读取', j.ok === true && Array.isArray(j.tools) && j.tools.length === 8);
+  check('覆盖读 / 找 / 点 / 填 / 跳转', ['read_page', 'find', 'click', 'type', 'goto'].every((n) => j.tools.some((t) => t.name === n)));
+  check('下发步数上限与单步 token 预算', j.limits.steps === 10 && j.limits.max_steps === 16 && j.limits.step_tokens === 700);
+
+  let r = await post({ goal: '' });
+  check('空目标被拒', r.status === 400 && (await r.json()).error?.code === 'EMPTY_GOAL');
+
+  r = await post({ goal: 'x'.repeat(700) });
+  check('超长目标被拒', r.status === 400 && (await r.json()).error?.code === 'TOO_LONG');
+
+  const bare = { ...authEnv, DB: makeAuthDB() };
+  r = await worker.fetch(
+    new Request('https://x.dev/api/agent', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ goal: '干点什么' }),
+    }),
+    bare,
+    {},
+  );
+  check('全新库（无站点默认凭据）直接 412', r.status === 412);
+
+  globalThis.__MODE__ = 'openai-stream';
+  r = await post({ goal: '帮我找登录按钮', page: { url: 'https://example.test/login', title: '登录页' } }, { Cookie: ownerCookie });
+  check('登录后返回 SSE 流', r.status === 200 && /text\/event-stream/.test(r.headers.get('content-type') || ''));
+  check('SSE 至少有一帧 delta', (await readFrames(r)).some((f) => f.delta));
+
+  const b1 = JSON.parse(lastUpstream.init.body);
+  check('系统提示带完整工具清单', /read_page/.test(b1.messages[0].content) && /goto/.test(b1.messages[0].content));
+  check('用户消息包含目标与当前页面', /帮我找登录按钮/.test(b1.messages[1].content) && /example\.test\/login/.test(b1.messages[1].content));
+  check('单步输出预算压到 700', b1.max_tokens === 700);
+  check('温度压低到 0.3', b1.temperature === 0.3);
+  check('不带任何聊天历史（只有 system + user）', b1.messages.length === 2);
+
+  const steps = Array.from({ length: 20 }, (_, i) => ({ tool: 'scroll', args: { to: 'down' }, result: 'ok#' + i }));
+  r = await post({ goal: '一直往下翻', steps, page: { url: 'https://example.test/a', title: '示例' } }, { Cookie: ownerCookie });
+  const um = JSON.parse(lastUpstream.init.body).messages[1].content;
+  check('提示词里只带最近 5 步', /ok#15/.test(um) && !/ok#9/.test(um));
+  check('超预算的旧步骤被丢弃', !/ok#0/.test(um) && !/ok#14/.test(um));
+  check('第 N 步编号按轨迹长度算（16 步之后是第 17 步）', /第 17 步/.test(um));
+
+  // 换模型不合法时回落到默认模型
+  r = await post({ goal: '看看这页', model: 'gpt-4o-mini' }, { Cookie: ownerCookie });
+  const b2 = JSON.parse(lastUpstream.init.body);
+  check('非法模型名回落到内置默认模型', b2.model === '@cf/meta/llama-3.1-8b-instruct');
+
+  // 未知工具名不会让请求炸掉，进提示词时被保留但截断
+  r = await post({ goal: 'x', steps: [{ tool: 'rm_rf' + 'y'.repeat(50), args: {}, result: 'r' }] }, { Cookie: ownerCookie });
+  check('未知工具名不会导致 500', r.status === 200);
+  delete globalThis.__MODE__;
+}
+
+console.log('\n[19] Agent 密钥：生成 / 跨站调用 / 撤销');
+{
+  const { env: authEnv, ownerCookie } = globalThis.__AUTH__;
+  const acall = (path, opts = {}) => worker.fetch(new Request('https://x.dev' + path, opts), authEnv, {});
+  const jsonHeaders = { 'Content-Type': 'application/json' };
+  globalThis.__MODE__ = 'openai-stream';
+
+  let r = await acall('/api/agent/keys');
+  check('未登录不能列密钥', r.status === 401);
+
+  r = await acall('/api/agent/keys', { method: 'POST', headers: jsonHeaders, body: JSON.stringify({ name: '油猴' }) });
+  check('未登录不能生成密钥', r.status === 401 && (await r.json()).error?.code === 'LOGIN_REQUIRED');
+
+  r = await acall('/api/agent/keys', {
+    method: 'POST',
+    headers: { ...jsonHeaders, Cookie: ownerCookie },
+    body: JSON.stringify({ name: '油猴脚本' }),
+  });
+  const k = await r.json();
+  check('登录后能生成 cfag_ 密钥', r.status === 200 && k.ok === true && /^cfag_[0-9a-f]{40}$/.test(k.key || ''));
+  check('同时给出打码前缀', typeof k.prefix === 'string' && k.prefix.includes('…'));
+
+  const list = await (await acall('/api/agent/keys', { headers: { Cookie: ownerCookie } })).json();
+  check('列表里有这一条', list.ok === true && list.keys.length === 1 && list.keys[0].name === '油猴脚本');
+  check('列表不回传明文密钥', !JSON.stringify(list.keys).includes(k.key));
+
+  // 关键用例：没有 Cookie，只有 Bearer —— 模拟油猴在别的网站上调用
+  r = await acall('/api/agent', {
+    method: 'POST',
+    headers: { ...jsonHeaders, Authorization: 'Bearer ' + k.key },
+    body: JSON.stringify({ goal: '看看这一页在卖什么', page: { url: 'https://shop.test/a', title: '商品页' } }),
+  });
+  check('Bearer 密钥可跨站（无 Cookie）调用', r.status === 200);
+  check('请求确实走了上游模型', /看看这一页在卖什么/.test(JSON.parse(lastUpstream.init.body).messages[1].content));
+
+  r = await acall('/api/agent', {
+    method: 'POST',
+    headers: { ...jsonHeaders, Authorization: 'Bearer cfag_' + '0'.repeat(40) },
+    body: JSON.stringify({ goal: '伪造的密钥' }),
+  });
+  check('伪造密钥直接 401（不回落站点额度）', r.status === 401 && (await r.json()).error?.code === 'BAD_AGENT_KEY');
+
+  r = await acall('/api/agent/keys/' + k.id, { method: 'DELETE', headers: { Cookie: ownerCookie } });
+  check('可以撤销密钥', r.status === 200 && (await r.json()).ok === true);
+
+  r = await acall('/api/agent', {
+    method: 'POST',
+    headers: { ...jsonHeaders, Authorization: 'Bearer ' + k.key },
+    body: JSON.stringify({ goal: '撤销后再试' }),
+  });
+  check('撤销后密钥立刻失效', r.status === 401);
+
+  const list2 = await (await acall('/api/agent/keys', { headers: { Cookie: ownerCookie } })).json();
+  check('列表里标记为已撤销', list2.keys[0].revoked === true);
+  delete globalThis.__MODE__;
 }
 
 console.log(`\n结果：${pass} 通过，${fail} 失败\n`);

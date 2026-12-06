@@ -14,7 +14,9 @@
 ├─ src/index.js           # 全部后端逻辑（路由 / D1 / 上下文裁剪 / SSE 转发 / 错误翻译）
 ├─ public/
 │  ├─ index.html          # 聊天界面 + 上下文选择 + 设置抽屉
-│  └─ app.js              # SSE 打字机 / Markdown / 上下文拼装 / 配置保存
+│  ├─ app.js              # SSE 打字机 / Markdown / 上下文拼装 / 配置保存
+│  ├─ agent-core.js       # Agent 引擎（页面内版）：把工具调用映射成真实 DOM 操作
+│  └─ cf-agent.user.js    # 油猴脚本：任意网页注入同一个引擎 + 悬浮面板
 ├─ update.bat             # 一键更新：git push + wrangler deploy（勿删）
 └─ scripts/selftest.mjs   # 离线自测（不部署、不耗额度）
 ```
@@ -135,6 +137,35 @@ Worker 首次收到请求时会自动 `CREATE TABLE IF NOT EXISTS`，所以老�
 | POST | `/api/chatlog` | 备份当前对话（`{title, model, messages}`） |
 | GET | `/api/chatlog/:id` | 取回一份备份的完整消息 |
 | DELETE | `/api/chatlog/:id` | 删除一份备份 |
+| GET | `/api/agent/tools` | Agent 工具清单 + 步数 / token 预算（前端与油猴共用同一份契约） |
+| POST | `/api/agent` | 单步推理：给目标 + 页面摘要 + 最近 5 步，返回下一步动作的 SSE |
+| GET | `/api/agent/keys` | 我的 Agent 密钥列表（只有打码前缀） |
+| POST | `/api/agent/keys` | 生成一枚 `cfag_` 密钥，**明文只返回一次** |
+| DELETE | `/api/agent/keys/:id` | 撤销密钥（油猴那边立刻失效） |
+
+### 浏览器 Agent（让它自己点页面）
+
+两种用法，共用一套工具协议（`read_page / find / click / type / press / scroll / goto / wait`）：
+
+| 场景 | 谁在执行 | 怎么用 |
+|---|---|---|
+| 站内 | `public/agent-core.js`（页面内引擎） | 顶栏 `Agent` → 写目标 → 开始；只能操作本站页面 |
+| 任意网页 | `public/cf-agent.user.js`（油猴脚本） | 装脚本 → 右下角 `◈` → 填 Agent 密钥 → 开始 |
+
+循环在浏览器里跑：每一步把「目标 + 页面摘要 + 最近 5 步轨迹」发到 `/api/agent`，模型回一个 JSON
+`{"thought","tool","args"}` 或 `{"done":true,"answer"}`，前端解析后交给引擎执行，结果再回灌下一步。
+
+省 token / 保安全的几个设计：
+
+- **不带聊天上下文**：`messages` 恒为 `system + user` 两条，历史对话一个字都不进
+- **只带最近 5 步轨迹**、单条结果截 600 字、`read_page` 正文截 3000 字
+- **单步输出 700 token**（`AGENT_STEP_TOKENS`），推理模型自动抬到 1600 留思考空间
+- **步数硬上限 16**（前端默认 6），死循环也烧不穿
+- **不点危险按钮**：命中「删除 / 支付 / 下单 / 注销 / 清空」时先弹确认，用户点取消就跳过这一步
+- **不读自己的 UI**：引擎会把 `[data-agent-ui]` 整块摘掉再取正文，避免模型读到自己的日志
+- **跨站用密钥不用 Cookie**：`cfag_` 密钥只存哈希，撤销即失效；它只能调 `/api/agent`，拿不到你的 Cloudflare Token
+
+> 没装油猴也能用站内 Agent；装了油猴后站内会自动切到脚本桥接（面板仍用站内那套，不会出现双份 UI）。
 
 ### 账号体系（网站 ID + 密码）
 
@@ -363,6 +394,7 @@ data: {"error":{"code":"QUOTA_EXCEEDED","message":"...","detail":"..."}}
 | `REGISTRATION_OPEN` | `true` | 是否开放注册；占住 owner 后建议改 `"false"` 关掉公开注册 |
 | `ALLOW_GUEST_CREDENTIALS` | `true` | 未登录 / 未填凭据的人是否借用站点默认凭据；`"false"` = 强制各用各的 |
 | `PBKDF2_ITER` | `10000` | 密码哈希迭代次数。免费计划 CPU 只有 10ms，别超过 10000；付费计划可调到 100000+ 更安全 |
+| `AGENT_STEP_TOKENS` | `700` | Agent 单步输出上限（一个 JSON 动作够用）；调小更省，但容易输出被截断成半截 JSON |
 
 改完 `wrangler.toml` 要重新部署才生效（双击 `update.bat` 或 `npx wrangler deploy`）。
 上下文每多一轮，token 大约多一倍本轮问答量——觉得额度紧张就把默认轮数调到 2，或者直接切「无记忆」。

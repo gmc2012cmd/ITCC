@@ -129,6 +129,15 @@
           <span class="hidden sm:inline">PK</span>
         </button>
 
+        <button id="btnAgent" title="Agent · 让它自己操作页面"
+          class="flex h-9 items-center gap-1.5 rounded-lg px-2.5 text-[13px] font-medium text-ink-soft transition hover:bg-surface-mute hover:text-ink">
+          <svg class="h-[17px] w-[17px]" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round">
+            <rect x="4" y="7" width="16" height="12" rx="3"/>
+            <path d="M12 7V4M8.5 12h.01M15.5 12h.01M9 15.5h6"/>
+          </svg>
+          <span class="hidden sm:inline">Agent</span>
+        </button>
+
         <button id="btnClear" title="新对话"
           class="flex h-9 items-center gap-1.5 rounded-lg px-2.5 text-[13px] font-medium text-ink-soft transition hover:bg-surface-mute hover:text-ink">
           <svg class="h-[17px] w-[17px]" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round">
@@ -194,6 +203,13 @@
           <path d="M13 2 4.5 13.5H11l-1 8.5L19.5 10.5H13l1-8.5Z"/>
         </svg>
         让多个模型同题 PK 一把
+      </button>
+      <button id="btnAgentHint" type="button"
+        class="mt-2 inline-flex items-center gap-1.5 rounded-full bg-surface-soft px-3 py-1.5 text-[12px] font-medium text-ink-soft transition hover:bg-surface-mute hover:text-ink">
+        <svg class="h-3.5 w-3.5" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
+          <rect x="4" y="7" width="16" height="12" rx="3"/><path d="M12 7V4M8.5 12h.01M15.5 12h.01M9 15.5h6"/>
+        </svg>
+        让 Agent 自己点一下这个页面
       </button>
     </div>
     <div id="chatList"></div>
@@ -279,6 +295,87 @@
       </div>
       <div id="pkBoard" class="grid items-start gap-3"></div>
       <div id="pkFooter" class="mt-5 flex flex-wrap items-center gap-2"></div>
+    </section>
+
+    <!-- ───────────── Agent 舞台 · 浏览器操作 ───────────── -->
+    <section id="agentStage" class="hidden" data-agent-ui="1">
+      <div class="mb-4 rounded-2xl bg-surface-soft px-4 py-3.5">
+        <div class="flex items-start gap-2.5">
+          <span class="mt-0.5 shrink-0 rounded-md bg-ink px-1.5 py-0.5 text-[10.5px] font-semibold text-white">Agent</span>
+          <div class="min-w-0 flex-1">
+            <div class="text-[14.5px] font-medium leading-relaxed text-ink">让它自己读页面、点按钮、填表单</div>
+            <div class="mt-1 flex flex-wrap items-center gap-x-2 gap-y-1 text-[11.5px] leading-relaxed text-ink-mute">
+              <span id="agentBridgeState" class="rounded bg-white px-1 py-0.5 font-mono text-[10px] font-semibold text-ink ring-1 ring-line">检测中</span>
+              <span>每步只发「目标 + 页面摘要 + 最近 5 步」，不碰聊天上下文</span>
+            </div>
+          </div>
+          <button id="btnAgentInstall" type="button"
+            class="shrink-0 rounded-lg bg-white px-2.5 py-1.5 text-[11.5px] font-medium text-ink ring-1 ring-line transition hover:bg-surface-mute">装到浏览器</button>
+        </div>
+      </div>
+
+      <div id="agentInstall" class="mb-4 hidden rounded-2xl bg-surface p-4 ring-1 ring-line">
+        <div class="text-[13px] font-semibold text-ink">油猴脚本 · 让 Agent 能操作任何网页</div>
+        <p class="mt-1.5 text-[11.5px] leading-relaxed text-ink-mute">
+          本站的 Agent 只能操作这个页面。装上脚本后，右下角会多一个「◈」按钮，在任意网页都能用同一套工具。
+          脚本需要一枚 Agent 密钥（不暴露你的 Cloudflare Token，可随时撤销）。
+        </p>
+        <ol class="mt-2.5 space-y-1 text-[11.5px] leading-relaxed text-ink-soft">
+          <li>1. 安装 <span class="font-medium text-ink">Tampermonkey</span>（油猴）扩展</li>
+          <li>2. 下载并安装下面的 <span class="font-mono text-[11px] text-ink">cf-agent.user.js</span></li>
+          <li>3. 在这里生成密钥，粘到脚本面板的设置里</li>
+        </ol>
+        <div class="mt-3 flex flex-wrap items-center gap-2">
+          <a href="./cf-agent.user.js" download="cf-agent.user.js"
+            class="rounded-lg bg-ink px-3 py-1.5 text-[11.5px] font-medium text-white transition hover:bg-ink/80">下载脚本</a>
+          <button id="btnAgentCopyScript" type="button"
+            class="rounded-lg bg-surface-mute px-3 py-1.5 text-[11.5px] font-medium text-ink transition hover:bg-line">复制脚本源码</button>
+          <button id="btnAgentGenKey" type="button"
+            class="rounded-lg bg-surface-mute px-3 py-1.5 text-[11.5px] font-medium text-ink transition hover:bg-line">生成 Agent 密钥</button>
+        </div>
+        <div id="agentKeyBox" class="mt-2.5 hidden rounded-xl bg-surface-soft px-3 py-2">
+          <div class="text-[11px] text-ink-mute">这串只显示一次，粘到油猴面板的「⚙」里：</div>
+          <div class="mt-1 flex items-center gap-2">
+            <code id="agentKeyText" class="min-w-0 flex-1 truncate font-mono text-[11.5px] text-ink"></code>
+            <button id="btnAgentCopyKey" type="button" class="shrink-0 rounded-md bg-white px-2 py-1 text-[11px] font-medium text-ink ring-1 ring-line">复制</button>
+          </div>
+        </div>
+      </div>
+
+      <div class="rounded-2xl bg-surface p-3 ring-1 ring-line">
+        <label for="agentGoal" class="mb-1.5 block text-[12.5px] font-medium text-ink">目标</label>
+        <textarea id="agentGoal" rows="3" maxlength="600"
+          placeholder="例如：帮我在这个页面找到搜索框，搜「Cloudflare Workers」，把前三条结果标题抄下来"
+          class="w-full resize-none rounded-xl bg-surface-soft px-3.5 py-2.5 text-[13.5px] leading-relaxed text-ink outline-none transition placeholder:text-ink-mute focus:bg-surface focus:ring-2 focus:ring-ink/20"></textarea>
+        <div id="agentPresets" class="mt-2 flex flex-wrap gap-1.5"></div>
+
+        <div class="mt-3 flex flex-wrap items-center gap-2">
+          <select id="agentMaxSteps"
+            class="h-9 cursor-pointer rounded-lg bg-surface-soft px-2.5 text-[12px] text-ink outline-none ring-1 ring-line">
+            <option value="4">最多 4 步 · 省</option>
+            <option value="6" selected>最多 6 步 · 推荐</option>
+            <option value="10">最多 10 步 · 复杂任务</option>
+          </select>
+          <select id="agentModel"
+            class="h-9 max-w-[200px] cursor-pointer truncate rounded-lg bg-surface-soft px-2.5 text-[12px] font-medium text-ink outline-none ring-1 ring-line"></select>
+          <label class="flex cursor-pointer items-center gap-1.5 text-[11.5px] text-ink-mute">
+            <input id="agentSafe" type="checkbox" checked class="h-3.5 w-3.5 accent-black" />
+            危险按钮先确认
+          </label>
+          <div class="ml-auto flex items-center gap-2">
+            <button id="btnAgentClear" type="button"
+              class="rounded-xl px-2.5 py-1.5 text-[11.5px] font-medium text-ink-soft transition hover:bg-surface-mute">清空</button>
+            <button id="btnAgentStop" type="button"
+              class="hidden rounded-xl bg-rose-600 px-3.5 py-1.5 text-[12.5px] font-medium text-white transition hover:bg-rose-700">停止</button>
+            <button id="btnAgentRun" type="button"
+              class="rounded-xl bg-ink px-3.5 py-1.5 text-[12.5px] font-medium text-white transition hover:bg-ink/80 disabled:cursor-not-allowed disabled:opacity-50">开始</button>
+          </div>
+        </div>
+        <div id="agentTip" class="mt-2 text-[11px] leading-relaxed text-ink-mute"></div>
+      </div>
+
+      <div id="agentLog" class="mt-4 space-y-2"></div>
+      <div id="agentFooter" class="mt-5 flex flex-wrap items-center gap-2"></div>
     </section>
   </main>
 
@@ -554,6 +651,28 @@
 
         <details class="rounded-xl bg-surface-soft px-3.5 py-2.5">
           <summary class="flex cursor-pointer list-none select-none items-center justify-between text-[12.5px] font-medium text-ink">
+            <span>Agent 接入</span>
+            <svg class="h-3.5 w-3.5 text-ink-mute" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round"><path d="m6 9 6 6 6-6"/></svg>
+          </summary>
+          <div class="mt-2.5 space-y-2">
+            <p class="text-[11.5px] leading-relaxed text-ink-mute">
+              给油猴脚本用的密钥。它只能调用 Agent 接口，读不到你的 Cloudflare Token，随时可撤销。
+            </p>
+            <button id="btnAcctGenKey" type="button"
+              class="w-full rounded-xl bg-surface py-2 text-[12.5px] font-medium text-ink ring-1 ring-line transition hover:bg-surface-mute">生成新密钥</button>
+            <div id="acctKeyBox" class="hidden rounded-lg bg-surface px-2.5 py-2 ring-1 ring-line">
+              <div class="text-[10.5px] text-ink-mute">只显示这一次：</div>
+              <div class="mt-0.5 flex items-center gap-2">
+                <code id="acctKeyText" class="min-w-0 flex-1 truncate font-mono text-[11px] text-ink"></code>
+                <button id="btnAcctCopyKey" type="button" class="shrink-0 rounded bg-surface-mute px-1.5 py-0.5 text-[10.5px] font-medium text-ink">复制</button>
+              </div>
+            </div>
+            <div id="agentKeyList" class="space-y-1"></div>
+          </div>
+        </details>
+
+        <details class="rounded-xl bg-surface-soft px-3.5 py-2.5">
+          <summary class="flex cursor-pointer list-none select-none items-center justify-between text-[12.5px] font-medium text-ink">
             <span>修改密码</span>
             <svg class="h-3.5 w-3.5 text-ink-mute" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round"><path d="m6 9 6 6 6-6"/></svg>
           </summary>
@@ -692,6 +811,7 @@
 
   <div id="toastWrap" class="pointer-events-none fixed inset-x-0 top-4 z-[60] flex flex-col items-center gap-2 px-4"></div>
 
+  <script src="./agent-core.js"></script>
   <script src="./app.js"></script>
 </body>
 </html>

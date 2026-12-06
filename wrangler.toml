@@ -48,6 +48,10 @@ MAX_DEBATE_TOKENS = "640"
 # 辩论模式：裁判点评的最大 token
 MAX_JUDGE_TOKENS = "900"
 
+# ── 浏览器 Agent ──
+# 单步输出上限：一步只回一个小 JSON，700 够用；调小更省但容易截成半截 JSON
+AGENT_STEP_TOKENS = "700"
+
 # ── 账号体系 ──
 # 是否开放注册（true / false）。关掉后只能由站长在 D1 里直接建账号
 REGISTRATION_OPEN = "true"
