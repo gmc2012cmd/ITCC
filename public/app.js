@@ -1736,9 +1736,38 @@ const agentState = {
   safe: true,
 };
 
+/**
+ * 跨站交接：把目标编码进 URL 的 hash 带走。
+ * hash 不会发给服务器、也不进 Referer，是跨域时唯一靠得住的通道
+ * （localStorage 必然按域隔离，油猴的 GM 存储也可能按域隔离）。
+ */
+function encodeAgentRun(goal) {
+  try {
+    const payload = { goal: String(goal || '').slice(0, 400), at: Date.now(), steps: [] };
+    return btoa(unescape(encodeURIComponent(JSON.stringify(payload))));
+  } catch {
+    return '';
+  }
+}
+
+/** 新标签页打开；用 <a target=_blank> 而不是 window.open，避免被弹窗拦截 */
+function openAgentTab(url) {
+  try {
+    const a = document.createElement('a');
+    a.href = url;
+    a.target = '_blank';
+    a.rel = 'noopener noreferrer';
+    document.documentElement.appendChild(a);
+    a.click();
+    a.remove();
+    return true;
+  } catch {
+    return false;
+  }
+}
+
 /** 优先用油猴注入的桥接；没有就用页面内引擎（只作用于本站） */
-function agentBridge() {
-  const b = window.__CF_AGENT_BRIDGE__;
+function agentBridge() {  const b = window.__CF_AGENT_BRIDGE__;
   if (b && typeof b.call === 'function') {
     return { call: b.call.bind(b), info: b.info ? b.info.bind(b) : null, kind: 'userscript' };
   }
@@ -2118,11 +2147,46 @@ async function runAgent(resumeSteps = 0) {
       card.setResult(result);
 
       if (result && result.navigating) {
+        const url = String(result.url || '');
+        let same = false;
         try {
-          localStorage.setItem(LS_AGENT_RUN, JSON.stringify({ goal, model, steps: agentState.steps, at: Date.now() }));
+          same = new URL(url, location.href).origin === location.origin;
         } catch {}
-        toast('页面要跳转，Agent 会在新页面接着跑', 'info');
-        location.assign(result.url);
+
+        if (same) {
+          try {
+            localStorage.setItem(
+              LS_AGENT_RUN,
+              JSON.stringify({ goal, model, steps: agentState.steps, at: Date.now() }),
+            );
+          } catch {}
+          toast('页面要跳转，Agent 会在新页面接着跑', 'info');
+          location.assign(url);
+          return;
+        }
+
+        // 跨站（B 站、淘宝这种）：本站的引擎跟不过去。
+        // 以前这里是 location.assign，一跳自己的界面就没了 —— 看起来就是「AI 消失了」。
+        // 现在开新标签页，把任务编码进 #cfagent= 带走，油猴脚本在新页面自动接上。
+        const code = encodeAgentRun(goal);
+        const carried = code ? `${url.split('#')[0]}#cfagent=${code}` : url;
+        try {
+          localStorage.setItem(
+            LS_AGENT_RUN,
+            JSON.stringify({ goal, model, steps: [], at: Date.now() }),
+          );
+        } catch {}
+        const opened = openAgentTab(carried);
+        if (bridge.kind === 'userscript') {
+          toast('已在新标签页打开，那边会自动接着跑', 'ok');
+        } else {
+          toast(
+            opened
+              ? '已开新标签页。跨站要靠油猴脚本接管，没装的话那个页面不会自己动'
+              : '新标签页被浏览器拦了，请手动打开 Agent 给的网址再点开始',
+            'warn',
+          );
+        }
         return;
       }
     }
@@ -2224,7 +2288,8 @@ function resumeAgentRun() {
   if (!saved || !saved.goal) return;
   if (Date.now() - Number(saved.at || 0) > 180000) return;
   const steps = Array.isArray(saved.steps) ? saved.steps.slice(-15) : [];
-  if (!steps.length || steps.length >= 10) return;
+  // 跨站交接过来的没有轨迹（换了站点，旧页面的元素序号也没意义），照样要跑
+  if (steps.length >= 10) return;
 
   agentState.steps = steps;
   openAgentStage();

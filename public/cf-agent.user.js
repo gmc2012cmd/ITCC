@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         CF Chat Agent · 浏览器操作员
 // @namespace    https://home.itcc.dpdns.org/
-// @version      1.0.0
+// @version      1.0.1
 // @description  在任意网页上召唤一个能读页面、点按钮、填表单的 AI Agent（由你的 CF Chat 站点提供推理）
 // @author       ITCC
 // @match        http://*/*
@@ -13,6 +13,7 @@
 // @grant        GM_getValue
 // @grant        GM_deleteValue
 // @grant        GM_registerMenuCommand
+// @grant        GM_openInTab
 // @connect      home.itcc.dpdns.org
 // ==/UserScript==
 
@@ -45,6 +46,83 @@
     else localStorage.setItem(k, val);
   };
   const del = (k) => (typeof GM_deleteValue === 'function' ? GM_deleteValue(k) : localStorage.removeItem(k));
+
+  /* ------------------------ 跨站交接（换标签页） ------------------------ */
+
+  /**
+   * 跨域以后 GM/localStorage 都不一定还能读到（油猴的存储可能按域隔离，
+   * localStorage 更是必然隔离），所以把「目标」编码进 URL 的 hash 带走：
+   * hash 不发给服务器、不进 Referer，是最稳的跨站通道。
+   */
+  function encodeRun(goal, steps) {
+    try {
+      const payload = { goal: String(goal || '').slice(0, 400), at: Date.now(), steps: steps || [] };
+      return btoa(unescape(encodeURIComponent(JSON.stringify(payload))));
+    } catch {
+      return '';
+    }
+  }
+
+  function decodeRun(code) {
+    try {
+      const o = JSON.parse(decodeURIComponent(escape(atob(String(code || '')))));
+      return o && o.goal ? o : null;
+    } catch {
+      return null;
+    }
+  }
+
+  /** 新标签页打开。油猴环境用 GM_openInTab，不会被弹窗拦截 */
+  function openTab(url) {
+    if (typeof GM_openInTab === 'function') {
+      try {
+        GM_openInTab(url, { active: true, insert: true, setParent: true });
+        return true;
+      } catch {}
+    }
+    try {
+      const a = document.createElement('a');
+      a.href = url;
+      a.target = '_blank';
+      a.rel = 'noopener noreferrer';
+      document.documentElement.appendChild(a);
+      a.click();
+      a.remove();
+      return true;
+    } catch {}
+    return false;
+  }
+
+  /**
+   * goto 的落地方式：
+   *  - 同域：本页跳，带完整轨迹（新页面接着跑最省 token）
+   *  - 跨域：**开新标签页，当前页保留**（否则当前页的 Agent 面板直接消失，用户以为 AI 没了）
+   */
+  function handoff(rawUrl, goal, steps) {
+    let target = String(rawUrl || '');
+    if (!/^https?:\/\//i.test(target)) return { mode: 'fail', url: target };
+
+    let same = false;
+    try {
+      same = new URL(target).origin === location.origin;
+    } catch {}
+
+    const code = encodeRun(goal, same ? steps : []);
+    const hashIdx = target.indexOf('#');
+    const base = hashIdx === -1 ? target : target.slice(0, hashIdx);
+    const carried = code ? `${base}#cfagent=${code}` : target;
+
+    // 尽力而为地存一份：同域时新页面可以直接读到完整轨迹
+    try {
+      set(K.run, { goal, steps: same ? steps : [], at: Date.now() });
+    } catch {}
+
+    if (same) {
+      location.assign(carried);
+      return { mode: 'same', url: carried };
+    }
+    return { mode: openTab(carried) ? 'tab' : 'fail', url: carried };
+  }
 
   /* -------------------------- DOM 工具引擎 -------------------------- */
 
@@ -534,6 +612,7 @@
   async function runAgent(goal) {
     if (run) return;
     const steps = [];
+    let hopped = false; // 已把任务交接出去：收尾时不能把续跑数据删掉
     run = { goal, steps, controller: new AbortController() };
     elBtnGo.disabled = true;
     elBtnStop.disabled = false;
@@ -618,10 +697,19 @@
         line.querySelector('.t').style.display = 'none';
 
         if (result.navigating) {
-          // 把现场存起来，新页面加载后自动接上
-          set(K.run, { goal, steps, at: Date.now() });
+          hopped = true;
+          const h = handoff(result.url, goal, steps);
+          if (h.mode === 'tab') {
+            setStat('已开新标签页');
+            addLog('', '换了标签页', '', '这个页面留着不动，新页面会自动接着跑（3 分钟内）');
+            return;
+          }
+          if (h.mode === 'fail') {
+            addLog('err', '打不开目标页', result.url, '可能被浏览器拦了，目标已填进输入框，手动打开后点开始即可');
+            elGoal.value = result.url;
+            return;
+          }
           setStat('跳转中…');
-          location.assign(result.url);
           return;
         }
       }
@@ -631,7 +719,7 @@
       elBtnGo.disabled = false;
       elBtnStop.disabled = true;
       run = null;
-      del(K.run);
+      if (!hopped) del(K.run);
     }
   }
 
@@ -693,32 +781,72 @@
   /* --------------------------- 跳转后续跑 --------------------------- */
 
   (function resume() {
-    let saved = get(K.run, null);
-    if (typeof saved === 'string') {
-      try {
-        saved = JSON.parse(saved);
-      } catch {
-        saved = null;
+    let tries = 0;
+    const attempt = () => {
+      if (tryResume()) return;
+      // 大站基本都是 SPA，hash 可能被路由改写/延迟可见；多等几秒再看，最多 12 秒
+      if (++tries < 12) setTimeout(attempt, 1000);
+    };
+    attempt();
+  })();
+
+  /** 返回 true 表示已经接到任务（或明确不该接），停止重试 */
+  function tryResume() {
+    // 优先读 URL 里的交接单：跨站跳转时 GM / localStorage 都不一定共享，hash 一定在
+    let saved = null;
+    let viaHash = false;
+    try {
+      const m = /#cfagent=([^&#]+)/.exec(location.hash || '');
+      if (m) {
+        saved = decodeRun(m[1]);
+        if (saved) {
+          viaHash = true;
+          // 把 hash 擦掉，免得刷新页面时又跑一遍
+          try {
+            history.replaceState(null, '', location.pathname + location.search);
+          } catch {}
+        }
+      }
+    } catch {}
+
+    if (!saved) {
+      const stored = get(K.run, null);
+      if (stored) {
+        if (typeof stored === 'string') {
+          try {
+            saved = JSON.parse(stored);
+          } catch {
+            saved = null;
+          }
+        } else {
+          saved = stored;
+        }
+        if (saved) del(K.run);
       }
     }
-    if (!saved || !saved.goal) return;
+    if (!saved || !saved.goal) return false;
+
     const age = Date.now() - Number(saved.at || 0);
-    del(K.run);
-    if (age > RESUME_TTL) return;
+    // hash 交接过来的放宽到 10 分钟：大站（B 站、淘宝）首屏经常要几秒到几十秒
+    if (age > (viaHash ? 600000 : RESUME_TTL)) return true;
+
     elPanel.hidden = false;
     refreshSetup();
-    if (!/^cfag_/.test(apiKey())) return;
-    setTimeout(() => {
-      // 复用上次的轨迹，从第 n+1 步继续
-      const steps = Array.isArray(saved.steps) ? saved.steps : [];
-      addLog('', '接上上次任务', '', saved.goal);
-      resumeRun(saved.goal, steps);
-    }, 400);
-  })();
+    if (!/^cfag_/.test(apiKey())) {
+      addLog('err', '接到任务但没有密钥', '', '点下面「⚙ 密钥」填好 cfag_，再点开始');
+      elGoal.value = saved.goal;
+      return true;
+    }
+    const steps = Array.isArray(saved.steps) ? saved.steps : [];
+    addLog('', '接上上次任务', '', saved.goal);
+    setTimeout(() => resumeRun(saved.goal, steps), 400);
+    return true;
+  }
 
   async function resumeRun(goal, steps) {
     elGoal.value = goal;
     if (run) return;
+    let hopped = false;
     run = { goal, steps, controller: new AbortController() };
     elBtnGo.disabled = true;
     elBtnStop.disabled = false;
@@ -765,8 +893,12 @@
         steps.push({ tool, args, result: JSON.stringify(result).slice(0, 1200) });
         addLog(result.ok === false ? 'err' : '', '结果', '', result.ok === false ? `✗ ${result.error}` : summary(result));
         if (result.navigating) {
-          set(K.run, { goal, steps, at: Date.now() });
-          location.assign(result.url);
+          hopped = true;
+          const h = handoff(result.url, goal, steps);
+          if (h.mode !== 'same') {
+            addLog('', '换了标签页', '', '新页面自动接着跑（3 分钟内）');
+            return;
+          }
           return;
         }
       }
@@ -775,7 +907,7 @@
       elBtnGo.disabled = false;
       elBtnStop.disabled = true;
       run = null;
-      del(K.run);
+      if (!hopped) del(K.run);
     }
   }
 })();
