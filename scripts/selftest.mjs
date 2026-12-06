@@ -1566,6 +1566,8 @@ console.log('\n[17] Agent 可见性 / 空结果策略');
   check('页面带 <meta name="cf-chat"> 自报家门', /<meta name="cf-chat"/.test(html17));
   check('脚本据此认出本站并记住域名', /meta\[name="cf-chat"\]/.test(us) && /set\(K\.base, origin\)/.test(us));
   check('manifest.site 用请求域名而不是硬编码', /site: new URL\(request\.url\)\.origin/.test(src));
+  check('脚本 @connect 包含 ai 与 home 两个域名', /@connect\s+ai\.itcc\.dpdns\.org/.test(us) && /@connect\s+home\.itcc\.dpdns\.org/.test(us));
+  check('脚本 @version 已升到 1.0.3', /@version\s+1\.0\.3/.test(us));
 }
 
 console.log(`\n结果：${pass} 通过，${fail} 失败\n`);

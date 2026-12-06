@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         CF Chat Agent · 浏览器操作员
-// @namespace    https://home.itcc.dpdns.org/
-// @version      1.0.2
+// @namespace    https://ai.itcc.dpdns.org/
+// @version      1.0.3
 // @description  在任意网页上召唤一个能读页面、点按钮、填表单的 AI Agent（由你的 CF Chat 站点提供推理）
 // @author       ITCC
 // @match        http://*/*
@@ -14,6 +14,7 @@
 // @grant        GM_deleteValue
 // @grant        GM_registerMenuCommand
 // @grant        GM_openInTab
+// @connect      ai.itcc.dpdns.org
 // @connect      home.itcc.dpdns.org
 // ==/UserScript==
 
@@ -29,8 +30,11 @@
 
   /* ----------------------------- 配置 ----------------------------- */
 
-  const SITE = 'https://home.itcc.dpdns.org'; // ← 换成你自己的域名时改这里
-  const SITE_HOSTS = ['home.itcc.dpdns.org']; // 本站页面只装桥接、不弹面板
+  // 默认站点：只在「没在自建页面上、也没手动填过」时兜底用。
+  // 真正生效的是 K.base：进到带 <meta name="cf-chat"> 的页面会自动记下那个域名。
+  // @connect 白名单见文件头部，换域名要同步改两处（@connect + 下面 SITE_HOSTS 可留空）。
+  const SITE = 'https://ai.itcc.dpdns.org';
+  const SITE_HOSTS = []; // 本站页面只装桥接、不弹面板（靠 meta 识别，无需硬编码）
   const MODEL = '@cf/meta/llama-3.1-8b-instruct';
   const MAX_STEPS = 10;
   const MAX_TEXT = 3000;
