@@ -1537,5 +1537,36 @@ console.log('\n[16] 油猴脚本安装通道');
   check('三个浏览器商店入口都在', (html.match(/microsoftedge\.microsoft\.com|chromewebstore\.google\.com|addons\.mozilla\.org/g) || []).length >= 3);
 }
 
+/* ---------------- 浏览器 Agent：可见性 / 空结果策略 ---------------- */
+console.log('\n[17] Agent 可见性 / 空结果策略');
+{
+  const core = readFileSync(new URL('../public/agent-core.js', import.meta.url), 'utf8');
+  const us = readFileSync(new URL('../public/cf-agent.user.js', import.meta.url), 'utf8');
+  const src = readFileSync(new URL('../src/index.js', import.meta.url), 'utf8');
+  const parts = ['function offscreenRect', 'function pinnedOut', 'emptyFindStreak'];
+
+  check('页面引擎排除了「fixed 面板挪出视口」的假元素', parts.every((k) => core.includes(k)));
+  check('油猴引擎规则一致（两份实现必须同步）', parts.every((k) => us.includes(k)));
+  check(
+    'pick 也过滤不可见元素（给了 selector 也不碰屏幕外的）',
+    /!inOwnUI\(el\) && visible\(el\)/.test(core) && /!inOwnUI\(el\) && visible\(el\)/.test(us),
+  );
+  check('连续失败后提示改口（别反复 find）', /emptyFindStreak >= 2/.test(core) && /emptyFindStreak >= 2/.test(us));
+  check('提示词限定 find 最多两次', /find 同一个词最多试两次/.test(src));
+  check('提示词区分 textarea / contenteditable', /textarea 或 contenteditable/.test(src));
+
+  // 几何边界：抽屉停在 right:0 + translateX(100%) 时，left 恰好等于视口宽
+  const offscreen = (r, w = 1546, h = 900) => r.right <= 0 || r.bottom <= 0 || r.left >= w || r.top >= h;
+  check('抽屉停在屏幕右侧（left=视口宽）判为视口外', offscreen({ left: 1546, right: 1936, top: 267, bottom: 307 }));
+  check('横向滑出的侧栏（right<=0）判为视口外', offscreen({ left: -400, right: -10, top: 0, bottom: 800 }));
+  check('视口内正常元素不被误判', !offscreen({ left: 100, right: 300, top: 50, bottom: 90 }));
+
+  // 换域名不用改脚本：页面自报家门 + manifest 用请求域名
+  const html17 = readFileSync(new URL('../public/index.html', import.meta.url), 'utf8');
+  check('页面带 <meta name="cf-chat"> 自报家门', /<meta name="cf-chat"/.test(html17));
+  check('脚本据此认出本站并记住域名', /meta\[name="cf-chat"\]/.test(us) && /set\(K\.base, origin\)/.test(us));
+  check('manifest.site 用请求域名而不是硬编码', /site: new URL\(request\.url\)\.origin/.test(src));
+}
+
 console.log(`\n结果：${pass} 通过，${fail} 失败\n`);
 process.exit(fail ? 1 : 0);

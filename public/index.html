@@ -5,6 +5,9 @@
   <meta name="viewport" content="width=device-width, initial-scale=1.0, viewport-fit=cover" />
   <title>AI Chat</title>
   <meta name="description" content="基于 Cloudflare Workers AI 的极简 AI 对话" />
+  <!-- 自报家门：油猴脚本靠这个认出「这里是本站」，并把当前域名记成 API 地址。
+       换域名 / 绑多个域名都不用改脚本。 -->
+  <meta name="cf-chat" content="1" />
   <script src="https://cdn.tailwindcss.com"></script>
   <script>
     tailwind.config = {
@@ -405,7 +408,7 @@
       <div class="rounded-2xl bg-surface p-3 ring-1 ring-line">
         <label for="agentGoal" class="mb-1.5 block text-[12.5px] font-medium text-ink">目标</label>
         <textarea id="agentGoal" rows="3" maxlength="600"
-          placeholder="例如：帮我在这个页面找到搜索框，搜「Cloudflare Workers」，把前三条结果标题抄下来"
+          placeholder="例如：把这个页面的标题和第一段总结成三句话"
           class="w-full resize-none rounded-xl bg-surface-soft px-3.5 py-2.5 text-[13.5px] leading-relaxed text-ink outline-none transition placeholder:text-ink-mute focus:bg-surface focus:ring-2 focus:ring-ink/20"></textarea>
         <div id="agentPresets" class="mt-2 flex flex-wrap gap-1.5"></div>
 

@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         CF Chat Agent · 浏览器操作员
 // @namespace    https://home.itcc.dpdns.org/
-// @version      1.0.1
+// @version      1.0.2
 // @description  在任意网页上召唤一个能读页面、点按钮、填表单的 AI Agent（由你的 CF Chat 站点提供推理）
 // @author       ITCC
 // @match        http://*/*
@@ -134,12 +134,41 @@
     }
   }
 
+  /** 完全落在视口矩形之外（上方/左侧也算） */
+  function offscreenRect(r) {
+    const w = window.innerWidth || 0;
+    const h = window.innerHeight || 0;
+    return r.right <= 0 || r.bottom <= 0 || r.left >= w || r.top >= h;
+  }
+
+  /**
+   * 自身或祖先里有 fixed / sticky 定位 → 再怎么滚动也不会把它带进视口。
+   * 抽屉、侧栏、弹层关闭时通常就是「fixed + translateX(100%)」停在屏幕外：
+   * getBoundingClientRect 会给出正常的宽高和视口外的坐标，只看尺寸根本发现不了。
+   */
+  function pinnedOut(el) {
+    let n = el;
+    for (let depth = 0; n && depth < 12; depth++) {
+      try {
+        const pos = getComputedStyle(n).position;
+        if (pos === 'fixed' || pos === 'sticky') return true;
+      } catch {}
+      n = n.parentElement;
+    }
+    return false;
+  }
+
   function visible(el) {
     if (!el || !el.getBoundingClientRect) return false;
     const r = el.getBoundingClientRect();
     if (r.width < 2 || r.height < 2) return false;
     const cs = getComputedStyle(el);
-    return cs.visibility !== 'hidden' && cs.display !== 'none' && cs.opacity !== '0';
+    if (cs.visibility === 'hidden' || cs.display === 'none' || cs.opacity === '0') return false;
+    try {
+      if (el.closest('[aria-hidden="true"],[inert]')) return false;
+    } catch {}
+    if (offscreenRect(r) && pinnedOut(el)) return false;
+    return true;
   }
 
   const sq = (s) => String(s == null ? '' : s).replace(/\s+/g, ' ').trim();
@@ -187,6 +216,9 @@
     };
   }
 
+  /** 连续空 find 的次数：用来把「换个词再试」升级成「这页没有，别找了」 */
+  let emptyFindStreak = 0;
+
   function find(args) {
     const text = sq(args.text || '').toLowerCase();
     const selector = sq(args.selector || '');
@@ -199,7 +231,18 @@
     }
     lastFind = list.slice(0, 40);
     const items = lastFind.slice(0, limit).map(shape);
-    return { ok: items.length > 0, count: list.length, items, note: items.length ? '用 i 做 click / type' : '没找到' };
+    const hit = items.length > 0;
+    emptyFindStreak = hit ? 0 : emptyFindStreak + 1;
+    return {
+      ok: hit,
+      count: list.length,
+      items,
+      note: hit
+        ? '用 i 做 click / type'
+        : emptyFindStreak >= 2
+          ? `连 ${emptyFindStreak} 次都没找到。这个页面大概率确实没有你要的元素：别再 find 同一个词，用 read_page 看全页，或直接 done 说明页面缺什么`
+          : '没找到：换个更短的词，或用 selector 直接试 textarea / input，也可以 read_page 看全页',
+    };
   }
 
   function pick(args) {
@@ -207,7 +250,7 @@
     if (args.selector) {
       try {
         const el = document.querySelector(String(args.selector));
-        if (el instanceof HTMLElement && !inOwnUI(el)) return el;
+        if (el instanceof HTMLElement && !inOwnUI(el) && visible(el)) return el;
       } catch {}
     }
     if (args.text) {
@@ -408,7 +451,21 @@
   window.__CF_AGENT_BRIDGE__ = { call, info, bridge: 'userscript' };
   window.dispatchEvent(new CustomEvent('cfagent:bridge-ready'));
 
-  if (SITE_HOSTS.includes(location.hostname)) return; // 本站用站点自带的 Agent 面板
+  // 站点自报家门（<meta name="cf-chat">）：任何域名部署了这套页面都能被认出来。
+  // 顺手把当前域名记成 API 地址——换域名、绑多个域名都不用改脚本。
+  const ownSite = (() => {
+    try {
+      if (!document.querySelector('meta[name="cf-chat"]')) return false;
+      const origin = location.origin;
+      const cur = String(get(K.base, '') || '');
+      if (/^https?:\/\//.test(origin) && (!cur || cur === SITE)) set(K.base, origin);
+      return true;
+    } catch {
+      return false;
+    }
+  })();
+
+  if (ownSite || SITE_HOSTS.includes(location.hostname)) return; // 本站用站点自带的 Agent 面板
 
   /* --------------------------- 悬浮面板 --------------------------- */
 

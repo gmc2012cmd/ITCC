@@ -22,12 +22,43 @@
     }
   }
 
+  /** 完全落在视口矩形之外（上方/左侧也算） */
+  function offscreenRect(r) {
+    const w = window.innerWidth || 0;
+    const h = window.innerHeight || 0;
+    return r.right <= 0 || r.bottom <= 0 || r.left >= w || r.top >= h;
+  }
+
+  /**
+   * 自身或祖先里有 fixed / sticky 定位 → 再怎么滚动也不会把它带进视口。
+   * 抽屉、侧栏、弹层关闭时通常就是「fixed + translateX(100%)」停在屏幕外：
+   * getBoundingClientRect 会给出正常的宽高和视口外的坐标，只看尺寸根本发现不了。
+   */
+  function pinnedOut(el) {
+    let n = el;
+    for (let depth = 0; n && depth < 12; depth++) {
+      try {
+        const pos = getComputedStyle(n).position;
+        if (pos === 'fixed' || pos === 'sticky') return true;
+      } catch {}
+      n = n.parentElement;
+    }
+    return false;
+  }
+
   function visible(el) {
     if (!el || !el.getBoundingClientRect) return false;
     const r = el.getBoundingClientRect();
     if (r.width < 2 || r.height < 2) return false;
     const cs = getComputedStyle(el);
-    return cs.visibility !== 'hidden' && cs.display !== 'none' && cs.opacity !== '0';
+    if (cs.visibility === 'hidden' || cs.display === 'none' || cs.opacity === '0') return false;
+    // aria-hidden / inert 在语义上已经对辅助技术隐藏，别再交给模型
+    try {
+      if (el.closest('[aria-hidden="true"],[inert]')) return false;
+    } catch {}
+    // 视口外分两种：页面下方的内容能滚过去，保留；被固定面板挪出去的回不来，排除
+    if (offscreenRect(r) && pinnedOut(el)) return false;
+    return true;
   }
 
   function sq(s) {
@@ -83,6 +114,9 @@
     };
   }
 
+  /** 连续空 find 的次数：用来把「换个词再试」升级成「这页没有，别找了」 */
+  let emptyFindStreak = 0;
+
   function find(args) {
     const text = sq(args.text || '').toLowerCase();
     const selector = sq(args.selector || '');
@@ -97,11 +131,18 @@
 
     lastFind = list.slice(0, 40);
     const items = lastFind.slice(0, limit).map(shape);
+    const hit = items.length > 0;
+    emptyFindStreak = hit ? 0 : emptyFindStreak + 1;
+
     return {
-      ok: items.length > 0,
+      ok: hit,
       count: list.length,
       items,
-      note: items.length ? '用 i 字段做 click / type' : '没找到，试试更短的文字或改用 read_page',
+      note: hit
+        ? '用 i 字段做 click / type'
+        : emptyFindStreak >= 2
+          ? `连 ${emptyFindStreak} 次都没找到。这个页面大概率确实没有你要的元素：别再 find 同一个词，用 read_page 看全页，或直接 done 说明页面缺什么`
+          : '没找到：换个更短的词，或用 selector 直接试 textarea / input，也可以 read_page 看全页',
     };
   }
 
@@ -110,7 +151,8 @@
     if (args.selector) {
       try {
         const el = document.querySelector(String(args.selector));
-        if (el && el instanceof HTMLElement && !inOwnUI(el)) return el;
+        // 明确给了 selector 也别碰看不见的（比如停在屏幕外的抽屉输入框）
+        if (el && el instanceof HTMLElement && !inOwnUI(el) && visible(el)) return el;
       } catch {}
     }
     if (args.text) {

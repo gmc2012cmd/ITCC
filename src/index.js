@@ -1028,7 +1028,10 @@ ${AGENT_TOOL_DOC}
 3. 一次只做一个动作，等结果回来再决定下一步。
 4. 页面信息已经够回答目标，立刻 done —— 不要为了多走几步而乱点。
 5. 碰到登录、验证码、支付、实名，直接 done 并说明需要人工处理。
-6. 不点「删除 / 支付 / 下单 / 注销 / 退订」这类破坏性按钮，除非目标明确要求。`;
+6. 不点「删除 / 支付 / 下单 / 注销 / 退订」这类破坏性按钮，除非目标明确要求。
+7. find 同一个词最多试两次。两次都没有，就认定这个页面没有你要的元素：改用 read_page 看全页，或者直接 done，在 answer 里说清这页缺什么、建议用户去哪。
+8. 「搜索框 / 输入框」不一定叫 input：也可能是 textarea 或 contenteditable。按文字找不到时，用 selector 直接试 textarea、input，而不是反复 find 同一个词。
+9. 报告结果时只写页面里真实看到的内容，不要编造标题、数字或链接。`;
 
 function agentKeyFromRequest(request) {
   const auth = request.headers.get('Authorization') || '';
@@ -1050,8 +1053,8 @@ function agentManifest(request) {
       observation_chars: AGENT_OBS_CHARS,
       trace_keep: AGENT_TRACE_KEEP,
     },
-    // 油猴脚本据此判断「当前页面是不是本站」
-    site: 'https://home.itcc.dpdns.org',
+    // 油猴脚本据此判断「当前页面是不是本站」；用请求本身的域名，换域名/多域名自动正确
+    site: new URL(request.url).origin,
   });
 }
 

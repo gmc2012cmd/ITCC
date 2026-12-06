@@ -1800,7 +1800,7 @@ function refreshAgentBridge() {
 function renderAgentPresets() {
   const list = [
     '把这一页的标题和第一段总结成三句话',
-    '找到页面上的搜索框，搜「Cloudflare Workers」，把前三条结果标题抄下来',
+    '如果这个页面有搜索框，搜「Cloudflare Workers」，把前三条结果标题抄下来；没有就直说',
     '把这一页所有按钮的文字列出来，标出哪个是主要操作',
     '滚动到底部，看有没有定价信息，有就抄下价格',
   ];
